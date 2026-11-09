@@ -413,6 +413,9 @@ def get_listening_ports(all_procs=None):
     return result
 
 
+_CF_CONFIG_CACHE = {"ts": 0.0, "version": None, "ingress": []}
+
+
 def get_cloudflared_status():
     """Returns dict with cloudflared process status and latest ingress rules."""
     status = {
@@ -445,35 +448,56 @@ def get_cloudflared_status():
     except Exception:
         pass
 
+    cfg = None
+    ver = None
+
+    # 1. Fast full-file search in cloudflared log for the last configuration update
     if os.path.exists(CLOUDFLARED_LOG):
         try:
-            size = os.path.getsize(CLOUDFLARED_LOG)
-            with open(CLOUDFLARED_LOG, "rb") as f:
-                if size > 250_000:
-                    f.seek(size - 250_000)
-                tail = f.read().decode("utf-8", errors="replace")
-            matches = re.findall(
-                r'Updated to new configuration config="(.*?)" version=(\d+)', tail
-            )
-            if matches:
-                raw_cfg, ver = matches[-1]
-                status["version"] = int(ver)
+            last_line = subprocess.check_output(
+                ["/usr/bin/grep", "Updated to new configuration", CLOUDFLARED_LOG],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            ).splitlines()[-1]
+            m = re.search(r'Updated to new configuration config="(.*?)" version=(\d+)', last_line)
+            if m:
+                raw_cfg, ver_str = m.group(1), m.group(2)
+                ver = int(ver_str)
                 unescaped = raw_cfg.encode("utf-8").decode("unicode_escape")
                 cfg = json.loads(unescaped)
-                for rule in cfg.get("ingress", []):
-                    hostname = rule.get("hostname")
-                    service = rule.get("service", "")
-                    if not hostname:
-                        continue
-                    m = re.search(r":(\d+)$", service)
-                    port = int(m.group(1)) if m else None
-                    status["ingress"].append(
-                        {"hostname": hostname, "service": service, "port": port}
-                    )
-                    if port:
-                        status["port_map"].setdefault(port, []).append(hostname)
         except Exception:
             pass
+
+    # 2. Fallback to Cloudflare API (cached for 60s) if log was rotated/cleared
+    now = time.time()
+    if not cfg:
+        if now - _CF_CONFIG_CACHE["ts"] < 60 and _CF_CONFIG_CACHE["ingress"]:
+            cfg = {"ingress": _CF_CONFIG_CACHE["ingress"]}
+            ver = _CF_CONFIG_CACHE["version"]
+        else:
+            api_res = fetch_cf_tunnel_config()
+            if api_res and "config" in api_res:
+                cfg = api_res["config"]
+                ver = api_res.get("version")
+                _CF_CONFIG_CACHE["ts"] = now
+                _CF_CONFIG_CACHE["version"] = ver
+                _CF_CONFIG_CACHE["ingress"] = cfg.get("ingress", [])
+
+    if cfg:
+        status["version"] = ver
+        for rule in cfg.get("ingress", []):
+            hostname = rule.get("hostname")
+            service = rule.get("service", "")
+            if not hostname:
+                continue
+            m = re.search(r":(\d+)$", service)
+            port = int(m.group(1)) if m else None
+            status["ingress"].append(
+                {"hostname": hostname, "service": service, "port": port}
+            )
+            if port:
+                status["port_map"].setdefault(port, []).append(hostname)
 
     return status
 
