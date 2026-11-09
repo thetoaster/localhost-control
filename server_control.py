@@ -1,0 +1,1657 @@
+#!/usr/bin/env python3
+import base64
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from urllib.parse import parse_qs, urlparse
+
+WORKSPACE_DIR = "/Users/roman/workspace"
+PROJECT_DIR = os.path.join(WORKSPACE_DIR, "localhost-control")
+CONF_FILE = os.path.join(PROJECT_DIR, "servers.conf")
+LOG_DIR = os.path.join(PROJECT_DIR, "logs")
+CLOUDFLARED_LOG = "/Library/Logs/com.cloudflare.cloudflared.err.log"
+CLOUDFLARED_CERT = os.path.expanduser("~/.cloudflared/cert.pem")
+TUNNEL_ID = ""
+DASHBOARD_PORT = int(os.environ.get("DASHBOARD_PORT", "80"))
+
+# Memory thresholds in MB
+MEM_WARN_MB = 1024.0   # 1.0 GB (amber warning)
+MEM_ALERT_MB = 1536.0  # 1.5 GB (red alert)
+
+ENV_PATH = (
+    "/usr/local/opt/node@22/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
+    "/Users/roman/.local/bin:/Users/roman/.yarn/bin"
+)
+
+os.makedirs(LOG_DIR, exist_ok=True)
+
+MANUALLY_STOPPED = set()
+LOCK = threading.Lock()
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
+
+
+def get_cf_credentials():
+    """Extracts accountID and apiToken from ~/.cloudflared/cert.pem."""
+    if not os.path.exists(CLOUDFLARED_CERT):
+        return None, None
+    try:
+        with open(CLOUDFLARED_CERT, "r", encoding="utf-8") as f:
+            pem = f.read()
+        body = "".join(line.strip() for line in pem.splitlines() if not line.startswith("---"))
+        data = json.loads(base64.b64decode(body).decode("utf-8"))
+        return data.get("accountID"), data.get("apiToken")
+    except Exception:
+        return None, None
+
+
+def fetch_cf_tunnel_config():
+    """Fetches live tunnel configuration from Cloudflare API if possible."""
+    acc_id, token = get_cf_credentials()
+    if not acc_id or not token:
+        return None
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/cfd_tunnel/{TUNNEL_ID}/configurations"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            if resp.get("success"):
+                return resp.get("result")
+    except Exception:
+        pass
+    return None
+
+
+def update_cf_tunnel_ports(hostnames_to_update, new_port: int):
+    """Updates Cloudflare Zero Trust Tunnel ingress rules for the given hostnames to new_port."""
+    if not hostnames_to_update:
+        return False, "No tunnel hostnames to update"
+    acc_id, token = get_cf_credentials()
+    if not acc_id or not token:
+        return False, "Cloudflare credentials not found in ~/.cloudflared/cert.pem"
+
+    current = fetch_cf_tunnel_config()
+    if not current or "config" not in current:
+        return False, "Could not fetch current Cloudflare tunnel config"
+
+    cfg = current["config"]
+    ingress = cfg.get("ingress", [])
+    updated_hosts = []
+    target_set = {h.lower() for h in hostnames_to_update}
+
+    for rule in ingress:
+        h = (rule.get("hostname") or "").lower()
+        if h in target_set:
+            old_svc = rule.get("service", "http://localhost:80")
+            new_svc = re.sub(r":\d+$", f":{new_port}", old_svc)
+            if new_svc == old_svc and not re.search(r":\d+$", old_svc):
+                new_svc = f"http://localhost:{new_port}"
+            rule["service"] = new_svc
+            updated_hosts.append(h)
+
+    if not updated_hosts:
+        return False, "No matching hostnames in active Cloudflare tunnel config"
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/cfd_tunnel/{TUNNEL_ID}/configurations"
+    payload = json.dumps({"config": cfg}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            if resp.get("success"):
+                ver = resp.get("result", {}).get("version", "?")
+                return True, f"Cloudflare Tunnel updated ({', '.join(updated_hosts)} → :{new_port}, v{ver})"
+    except Exception as e:
+        return False, f"Cloudflare API error: {e}"
+    return False, "Cloudflare API update failed"
+
+
+def extract_entry_hostnames(entry):
+    """Extracts public hostnames configured for a project in servers.conf (excluding Workers)."""
+    hosts = []
+    for u in entry.get("urls", []):
+        if "worker" in u.lower():
+            continue
+        clean = re.sub(r"\s*\(.*?\)\s*", "", u).strip()
+        parsed = urlparse(clean if "://" in clean else f"https://{clean}")
+        h = (parsed.hostname or "").lower()
+        if h and h not in ("localhost", "127.0.0.1"):
+            hosts.append(h)
+    return hosts
+
+
+def parse_conf():
+    entries = []
+    if not os.path.exists(CONF_FILE):
+        return entries
+    with open(CONF_FILE, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 5:
+                continue
+            autostart_str, folder, port_str, reachable, command = (
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
+                "|".join(parts[4:]).strip(),
+            )
+            try:
+                port = int(port_str)
+            except ValueError:
+                continue
+            urls = [u.strip() for u in reachable.split(",") if u.strip()]
+            entries.append(
+                {
+                    "id": f"{slugify(folder)}_{port}",
+                    "autostart": autostart_str.lower() in ("on", "true", "yes", "1"),
+                    "folder": folder,
+                    "abs_path": os.path.join(WORKSPACE_DIR, folder),
+                    "port": port,
+                    "reachable": reachable,
+                    "urls": urls,
+                    "command": command,
+                    "log_file": os.path.join(LOG_DIR, f"{slugify(folder)}.log"),
+                    "is_self": (port == DASHBOARD_PORT or folder == "localhost-control"),
+                }
+            )
+    return entries
+
+
+def set_autostart_in_conf(folder: str, port: int, enabled: bool):
+    if not os.path.exists(CONF_FILE):
+        return False
+    with open(CONF_FILE, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    new_lines = []
+    updated = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            new_lines.append(raw_line)
+            continue
+        parts = [p.strip() for p in stripped.split("|")]
+        if len(parts) >= 5 and parts[1] == folder and parts[2] == str(port):
+            parts[0] = "on " if enabled else "off"
+            new_lines.append(
+                f"{parts[0]} | {parts[1]:<27} | {parts[2]:<4} | {parts[3]:<76} | {'|'.join(parts[4:])}\n"
+            )
+            updated = True
+        else:
+            new_lines.append(raw_line)
+
+    if updated:
+        with open(CONF_FILE, "w", encoding="utf-8") as f:
+            f.writelines(new_lines)
+    return updated
+
+
+def set_port_in_conf(folder: str, old_port: int, new_port: int):
+    if not os.path.exists(CONF_FILE):
+        return False
+    with open(CONF_FILE, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    new_lines = []
+    updated = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            new_lines.append(raw_line)
+            continue
+        parts = [p.strip() for p in stripped.split("|")]
+        if len(parts) >= 5 and parts[1] == folder and parts[2] == str(old_port):
+            parts[2] = str(new_port)
+            parts[3] = re.sub(
+                rf"(localhost|127\.0\.0\.1):{old_port}\b",
+                rf"\1:{new_port}",
+                parts[3],
+            )
+            cmd = "|".join(parts[4:])
+            cmd = re.sub(rf"\b{old_port}\b", str(new_port), cmd)
+            a_str = f"{parts[0]:<3}"
+            new_lines.append(
+                f"{a_str} | {parts[1]:<27} | {parts[2]:<4} | {parts[3]:<76} | {cmd}\n"
+            )
+            updated = True
+        else:
+            new_lines.append(raw_line)
+
+    if updated:
+        with open(CONF_FILE, "w", encoding="utf-8") as f:
+            f.writelines(new_lines)
+    return updated
+
+
+def get_all_process_table():
+    """Returns dict of all system processes: pid -> {pid, ppid, pgid, rss_kb, etime, args}"""
+    procs = {}
+    try:
+        ps_out = subprocess.check_output(
+            ["ps", "-ax", "-o", "pid=,ppid=,pgid=,rss=,etime=,args="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        for line in ps_out.splitlines():
+            m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$", line)
+            if m:
+                p = int(m.group(1))
+                procs[p] = {
+                    "pid": p,
+                    "ppid": int(m.group(2)),
+                    "pgid": int(m.group(3)),
+                    "rss_kb": int(m.group(4)),
+                    "uptime": m.group(5),
+                    "args": m.group(6).strip(),
+                }
+    except Exception:
+        pass
+    return procs
+
+
+def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, is_self: bool = False):
+    """Computes total RSS memory (in MB) and process count for a service's process tree/group."""
+    if is_self:
+        info = all_procs.get(target_pid)
+        rss_kb = info["rss_kb"] if info else 0
+        return round(rss_kb / 1024.0, 1), 1
+
+    # Find the root ancestor of target_pid that belongs to this service (stop at launchd/1, server_control, or login shell)
+    my_pid = os.getpid()
+    root_pid = target_pid
+    visited = set()
+    while root_pid in all_procs and root_pid not in visited:
+        visited.add(root_pid)
+        parent_pid = all_procs[root_pid]["ppid"]
+        if parent_pid <= 1 or parent_pid == my_pid:
+            break
+        p_info = all_procs.get(parent_pid)
+        if not p_info:
+            break
+        p_args = p_info["args"]
+        # Stop if parent is an interactive login shell or IDE
+        if p_args in ("-zsh", "/bin/zsh", "/bin/zsh -l", "-bash", "/bin/bash") or "language_server" in p_args:
+            break
+        root_pid = parent_pid
+
+    # Build parent -> children map
+    children_map = {}
+    for pid, info in all_procs.items():
+        children_map.setdefault(info["ppid"], []).append(pid)
+
+    # Collect all descendants of root_pid + any process sharing target_pgid (if target_pgid > 1 and != my_pid)
+    tree_pids = set()
+    stack = [root_pid]
+    while stack:
+        curr = stack.pop()
+        if curr in tree_pids:
+            continue
+        tree_pids.add(curr)
+        for ch in children_map.get(curr, []):
+            stack.append(ch)
+
+    if target_pgid > 1 and target_pgid != my_pid:
+        for pid, info in all_procs.items():
+            if info["pgid"] == target_pgid:
+                tree_pids.add(pid)
+                # Also include descendants of any process in that pgid
+                sub_stack = [pid]
+                while sub_stack:
+                    c = sub_stack.pop()
+                    for ch in children_map.get(c, []):
+                        if ch not in tree_pids:
+                            tree_pids.add(ch)
+                            sub_stack.append(ch)
+
+    total_kb = sum(all_procs[p]["rss_kb"] for p in tree_pids if p in all_procs)
+    return round(total_kb / 1024.0, 1), len(tree_pids)
+
+
+def get_listening_ports(all_procs=None):
+    """Returns dict: port -> list of process dicts {pid, ppid, pgid, cmd, cwd, args, uptime, mem_mb, proc_count}"""
+    result = {}
+    if all_procs is None:
+        all_procs = get_all_process_table()
+
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fpcn"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return result
+
+    pid_ports = {}
+    cur_pid = None
+    cur_cmd = ""
+    for line in out.splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:]
+        if tag == "p":
+            cur_pid = int(val)
+        elif tag == "c":
+            cur_cmd = val
+        elif tag == "n" and cur_pid is not None:
+            m = re.search(r":(\d+)$", val)
+            if m:
+                port = int(m.group(1))
+                pid_ports.setdefault(cur_pid, {"cmd": cur_cmd, "ports": set()})["ports"].add(port)
+
+    if not pid_ports:
+        return result
+
+    pids_str = ",".join(str(p) for p in pid_ports.keys())
+    cwds = {}
+    try:
+        cwd_out = subprocess.check_output(
+            ["lsof", "-a", "-p", pids_str, "-d", "cwd", "-Fn"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        cpid = None
+        for line in cwd_out.splitlines():
+            if line.startswith("p"):
+                cpid = int(line[1:])
+            elif line.startswith("n") and cpid is not None:
+                cwds[cpid] = line[1:]
+    except Exception:
+        pass
+
+    my_pid = os.getpid()
+    for pid, data in pid_ports.items():
+        info = all_procs.get(pid, {})
+        pgid = info.get("pgid", pid)
+        mem_mb, proc_count = compute_tree_memory_mb(
+            pid, pgid, all_procs, is_self=(pid == my_pid)
+        )
+        proc = {
+            "pid": pid,
+            "ppid": info.get("ppid", 0),
+            "pgid": pgid,
+            "uptime": info.get("uptime", ""),
+            "cmd": data["cmd"],
+            "cwd": cwds.get(pid, ""),
+            "args": info.get("args", data["cmd"]),
+            "mem_mb": mem_mb,
+            "proc_count": proc_count,
+        }
+        for port in data["ports"]:
+            result.setdefault(port, []).append(proc)
+
+    return result
+
+
+def get_cloudflared_status():
+    """Returns dict with cloudflared process status and latest ingress rules."""
+    status = {
+        "running": False,
+        "pid": None,
+        "uptime": "",
+        "version": None,
+        "ingress": [],
+        "port_map": {},
+    }
+    try:
+        ps_out = subprocess.check_output(
+            ["pgrep", "-fl", "cloudflared.*tunnel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if ps_out:
+            first = ps_out.splitlines()[0]
+            pid = int(first.split()[0])
+            status["running"] = True
+            status["pid"] = pid
+            et = subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "etime="],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            ).strip()
+            status["uptime"] = et
+    except Exception:
+        pass
+
+    if os.path.exists(CLOUDFLARED_LOG):
+        try:
+            size = os.path.getsize(CLOUDFLARED_LOG)
+            with open(CLOUDFLARED_LOG, "rb") as f:
+                if size > 250_000:
+                    f.seek(size - 250_000)
+                tail = f.read().decode("utf-8", errors="replace")
+            matches = re.findall(
+                r'Updated to new configuration config="(.*?)" version=(\d+)', tail
+            )
+            if matches:
+                raw_cfg, ver = matches[-1]
+                status["version"] = int(ver)
+                unescaped = raw_cfg.encode("utf-8").decode("unicode_escape")
+                cfg = json.loads(unescaped)
+                for rule in cfg.get("ingress", []):
+                    hostname = rule.get("hostname")
+                    service = rule.get("service", "")
+                    if not hostname:
+                        continue
+                    m = re.search(r":(\d+)$", service)
+                    port = int(m.group(1)) if m else None
+                    status["ingress"].append(
+                        {"hostname": hostname, "service": service, "port": port}
+                    )
+                    if port:
+                        status["port_map"].setdefault(port, []).append(hostname)
+        except Exception:
+            pass
+
+    return status
+
+
+def match_process_for_entry(entry, port_procs):
+    if not port_procs:
+        return None
+    if entry.get("is_self"):
+        for p in port_procs:
+            if p["pid"] == os.getpid():
+                return p
+        return port_procs[0]
+    abs_path = os.path.normpath(entry["abs_path"])
+    for p in port_procs:
+        cwd = os.path.normpath(p.get("cwd") or "")
+        args = p.get("args") or ""
+        if cwd == abs_path or cwd.startswith(abs_path + "/") or abs_path in args:
+            return p
+    return None
+
+
+def start_service(entry):
+    if entry.get("is_self"):
+        return True, "localhost-control is already running"
+    folder_path = entry["abs_path"]
+    if not os.path.isdir(folder_path):
+        return False, f"Directory not found: {folder_path}"
+
+    with LOCK:
+        MANUALLY_STOPPED.discard(entry["id"])
+
+    env = os.environ.copy()
+    env["PATH"] = ENV_PATH + ":" + env.get("PATH", "")
+    env["PORT"] = str(entry["port"])
+
+    log_path = entry["log_file"]
+    with open(log_path, "a", encoding="utf-8") as lf:
+        lf.write(
+            f"\n--- [{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting: {entry['command']} (port {entry['port']}) ---\n"
+        )
+        lf.flush()
+        subprocess.Popen(
+            entry["command"],
+            cwd=folder_path,
+            env=env,
+            shell=True,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return True, f"Started {entry['folder']} on port {entry['port']}"
+
+
+def stop_port(port: int, entry_id: str = None):
+    if entry_id:
+        with LOCK:
+            MANUALLY_STOPPED.add(entry_id)
+
+    listening = get_listening_ports()
+    procs = listening.get(port, [])
+    if not procs:
+        return True, f"No process listening on port {port}"
+
+    pids_to_kill = set()
+    pgids_to_kill = set()
+    for p in procs:
+        pid = p["pid"]
+        ppid = p["ppid"]
+        pgid = p["pgid"]
+        pids_to_kill.add(pid)
+        if ppid > 1:
+            try:
+                p_args = subprocess.check_output(
+                    ["ps", "-p", str(ppid), "-o", "args="],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                if any(k in p_args for k in ("npm", "node", "next", "uvicorn", "python", "tsx", "sh -c")):
+                    pids_to_kill.add(ppid)
+            except Exception:
+                pass
+        if pgid > 1 and pgid != os.getpgid(0):
+            pgids_to_kill.add(pgid)
+
+    for pgid in pgids_to_kill:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            pass
+
+    for pid in pids_to_kill:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+    for _ in range(10):
+        time.sleep(0.25)
+        if port not in get_listening_ports():
+            return True, f"Stopped port {port}"
+
+    survivors = get_listening_ports().get(port, [])
+    for p in survivors:
+        try:
+            os.kill(p["pid"], signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(0.2)
+    return True, f"Killed processes on port {port}"
+
+
+def build_status_payload():
+    entries = parse_conf()
+    all_procs = get_all_process_table()
+    listening = get_listening_ports(all_procs)
+    cf = get_cloudflared_status()
+
+    port_counts = {}
+    for e in entries:
+        port_counts[e["port"]] = port_counts.get(e["port"], 0) + 1
+
+    services = []
+    total_mem_mb = 0.0
+
+    for e in entries:
+        port = e["port"]
+        port_procs = listening.get(port, [])
+        proc = match_process_for_entry(e, port_procs)
+        if not proc and port_counts.get(port, 0) == 1 and port_procs:
+            proc = port_procs[0]
+
+        conflict_proc = None
+        if not proc and port_procs:
+            conflict_proc = port_procs[0]
+
+        mem_mb = proc["mem_mb"] if proc else 0.0
+        proc_count = proc["proc_count"] if proc else 0
+        if proc:
+            total_mem_mb += mem_mb
+
+        mem_status = "normal"
+        if mem_mb >= MEM_ALERT_MB:
+            mem_status = "alert"
+        elif mem_mb >= MEM_WARN_MB:
+            mem_status = "warn"
+
+        cf_hosts = cf["port_map"].get(port, [])
+        services.append(
+            {
+                "id": e["id"],
+                "folder": e["folder"],
+                "port": port,
+                "autostart": e["autostart"],
+                "is_self": e["is_self"],
+                "manually_stopped": e["id"] in MANUALLY_STOPPED,
+                "command": e["command"],
+                "urls": e["urls"],
+                "reachable": e["reachable"],
+                "running": proc is not None,
+                "pid": proc["pid"] if proc else None,
+                "uptime": proc["uptime"] if proc else "",
+                "mem_mb": mem_mb,
+                "proc_count": proc_count,
+                "mem_status": mem_status,
+                "proc_args": proc["args"] if proc else "",
+                "conflict": (
+                    {
+                        "pid": conflict_proc["pid"],
+                        "cwd": conflict_proc["cwd"],
+                        "args": conflict_proc["args"],
+                    }
+                    if conflict_proc
+                    else None
+                ),
+                "cloudflare_tunnel_hosts": cf_hosts,
+            }
+        )
+
+    for rule in cf["ingress"]:
+        rport = rule.get("port")
+        rule["origin_up"] = bool(rport and rport in listening)
+        if rport and rport in listening:
+            p0 = listening[rport][0]
+            rule["origin_cwd"] = (
+                os.path.relpath(p0["cwd"], WORKSPACE_DIR)
+                if p0.get("cwd", "").startswith(WORKSPACE_DIR)
+                else p0.get("cmd", "")
+            )
+            rule["origin_pid"] = p0["pid"]
+        else:
+            rule["origin_cwd"] = None
+            rule["origin_pid"] = None
+
+    return {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "conf_file": CONF_FILE,
+        "mem_warn_mb": MEM_WARN_MB,
+        "mem_alert_mb": MEM_ALERT_MB,
+        "total_mem_mb": round(total_mem_mb, 1),
+        "services": services,
+        "cloudflare": cf,
+    }
+
+
+def supervisor_loop():
+    """Background loop that ensures all autostart=on services are running."""
+    while True:
+        try:
+            entries = parse_conf()
+            listening = get_listening_ports()
+            for e in entries:
+                if e.get("is_self") or not e["autostart"]:
+                    continue
+                with LOCK:
+                    if e["id"] in MANUALLY_STOPPED:
+                        continue
+                port = e["port"]
+                if port not in listening:
+                    start_service(e)
+                    time.sleep(1.5)
+        except Exception:
+            pass
+        time.sleep(15)
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Local Server Control — localhost</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --card: #131a26;
+    --card-hover: #182130;
+    --border: #232f42;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #2ea043;
+    --green-bg: rgba(46, 160, 67, 0.14);
+    --red: #f85149;
+    --red-bg: rgba(248, 81, 73, 0.16);
+    --amber: #d29922;
+    --amber-bg: rgba(210, 153, 34, 0.16);
+    --blue: #58a6ff;
+    --blue-bg: rgba(88, 166, 255, 0.14);
+    --cf: #f6821f;
+    --cf-bg: rgba(246, 130, 31, 0.14);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 32px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 18px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .title-wrap h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .title-wrap .sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .top-badges {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--card);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .dot.green { background: #3fb950; box-shadow: 0 0 8px #3fb950; }
+  .dot.red { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .dot.amber { background: var(--amber); }
+
+  .alert-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    border-radius: 8px;
+    background: rgba(248, 81, 73, 0.14);
+    border: 1px solid rgba(248, 81, 73, 0.45);
+    color: #ffa198;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  .alert-banner.visible { display: flex; }
+
+  .section-title {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 22px 0 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  th {
+    text-align: left;
+    padding: 10px 14px;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    background: rgba(255,255,255,0.02);
+    border-bottom: 1px solid var(--border);
+  }
+  td {
+    padding: 12px 14px;
+    border-bottom: 1px solid rgba(35, 47, 66, 0.6);
+    vertical-align: middle;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: var(--card-hover); }
+  tr.row-alert td { background: rgba(248, 81, 73, 0.06); }
+
+  .proj-name {
+    font-weight: 600;
+    color: var(--text);
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .self-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(88, 166, 255, 0.16);
+    color: var(--blue);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    text-transform: uppercase;
+  }
+  .proj-cmd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    max-width: 300px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .badge.up { background: var(--green-bg); color: #56d364; border: 1px solid rgba(46,160,67,0.35); }
+  .badge.down { background: rgba(139,148,158,0.12); color: var(--muted); border: 1px solid rgba(139,148,158,0.2); }
+  .badge.conflict { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.35); }
+  .badge.mem-ok { background: rgba(255,255,255,0.04); color: #c9d1d9; border: 1px solid var(--border); }
+  .badge.mem-warn { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.45); }
+  .badge.mem-alert {
+    background: var(--red-bg);
+    color: #ff7b72;
+    border: 1px solid rgba(248, 81, 73, 0.6);
+    animation: pulseAlert 1.6s infinite ease-in-out;
+  }
+  @keyframes pulseAlert {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(248, 81, 73, 0.35); }
+    50% { box-shadow: 0 0 10px 2px rgba(248, 81, 73, 0.45); }
+  }
+  .badge.cf { background: var(--cf-bg); color: #ffa657; border: 1px solid rgba(246,130,31,0.35); text-decoration: none; margin: 2px 4px 2px 0; }
+  .badge.cf:hover { background: rgba(246, 130, 31, 0.25); }
+  .badge.url { background: var(--blue-bg); color: var(--blue); border: 1px solid rgba(88,166,255,0.3); text-decoration: none; margin: 2px 4px 2px 0; }
+  .badge.url:hover { background: rgba(88, 166, 255, 0.25); }
+  .badge.worker { background: rgba(163, 113, 247, 0.14); color: #d2a8ff; border: 1px solid rgba(163, 113, 247, 0.35); text-decoration: none; margin: 2px 4px 2px 0; }
+
+  .port-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .port-link {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 600;
+    color: var(--blue);
+    text-decoration: none;
+  }
+  .port-link:hover { text-decoration: underline; }
+  .port-edit-btn {
+    padding: 2px 5px;
+    font-size: 11px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+  }
+  .port-edit-btn:hover {
+    color: var(--text);
+    background: #1c2536;
+    border-color: var(--border);
+  }
+  .port-input {
+    width: 68px;
+    padding: 3px 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--text);
+    background: #0b0f17;
+    border: 1px solid var(--blue);
+    border-radius: 5px;
+    outline: none;
+  }
+  .meta-small {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    margin-top: 2px;
+  }
+
+  .btn-group {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  button {
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: #1c2536;
+    color: var(--text);
+    transition: all 0.12s ease;
+  }
+  button:hover { background: #263248; border-color: #384863; }
+  button:disabled { opacity: 0.45; cursor: wait; }
+  button.primary { background: rgba(46, 160, 67, 0.2); border-color: rgba(46, 160, 67, 0.5); color: #7ee787; }
+  button.primary:hover { background: rgba(46, 160, 67, 0.32); }
+  button.danger { background: rgba(248, 81, 73, 0.15); border-color: rgba(248, 81, 73, 0.4); color: #ff7b72; }
+  button.danger:hover { background: rgba(248, 81, 73, 0.28); }
+  button.warn { background: rgba(210, 153, 34, 0.16); border-color: rgba(210, 153, 34, 0.45); color: #e3b341; }
+  button.warn:hover { background: rgba(210, 153, 34, 0.28); }
+
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    user-select: none;
+  }
+  .toggle input { accent-color: #3fb950; width: 15px; height: 15px; cursor: pointer; }
+
+  .cf-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 10px;
+    padding: 14px;
+  }
+  .cf-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.015);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .cf-host {
+    font-weight: 600;
+    font-size: 13px;
+    color: #ffa657;
+    text-decoration: none;
+  }
+  .cf-host:hover { text-decoration: underline; }
+  .cf-target {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.7);
+    z-index: 100;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    width: 100%;
+    max-width: 920px;
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+  }
+  .modal-header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 600;
+  }
+  .modal-body {
+    padding: 14px 16px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    background: #090d14;
+    color: #c9d1d9;
+    flex: 1;
+  }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 24px;
+    background: #1f293d;
+    border: 1px solid #3b4e70;
+    color: var(--text);
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    display: none;
+    z-index: 200;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div class="title-wrap">
+    <h1>
+      <span>Workspace Server Control</span>
+    </h1>
+    <div class="sub" id="confPath">/Users/roman/workspace/localhost-control/servers.conf</div>
+  </div>
+  <div class="top-badges">
+    <div class="pill" id="totalMemPill">
+      <span>RAM: —</span>
+    </div>
+    <div class="pill" id="cfDaemonPill">
+      <span class="dot amber"></span>
+      <span>Cloudflare Tunnel: checking...</span>
+    </div>
+    <div class="pill">
+      <span id="lastUpdated">Updating...</span>
+    </div>
+    <button onclick="fetchStatus()">Refresh</button>
+  </div>
+</div>
+
+<div class="alert-banner" id="memAlertBanner"></div>
+
+<div class="section-title">
+  <span>Configured Workspace Projects (servers.conf)</span>
+  <span id="runningSummary"></span>
+</div>
+
+<div class="card">
+  <table>
+    <thead>
+      <tr>
+        <th>Project</th>
+        <th>Status</th>
+        <th>Memory (Tree RSS)</th>
+        <th>Local Port</th>
+        <th>Reachable At (Local & Online)</th>
+        <th>Cloudflare Tunnel Match</th>
+        <th>Auto-Start</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody id="servicesBody">
+      <tr><td colspan="8" style="color:var(--muted)">Loading services...</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="section-title">
+  <span>Active Cloudflare Tunnel Ingress Routes (Synced with Cloudflare Zero Trust API)</span>
+  <span id="cfVersion"></span>
+</div>
+
+<div class="card">
+  <div class="cf-grid" id="cfGrid">
+    <div style="color:var(--muted)">Loading tunnel routes...</div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="logModal" onclick="if(event.target===this)closeLogs()">
+  <div class="modal">
+    <div class="modal-header">
+      <span id="logModalTitle">Logs</span>
+      <button onclick="closeLogs()">Close</button>
+    </div>
+    <div class="modal-body" id="logModalContent">Loading...</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let editingPortId = null;
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 4000);
+}
+
+function formatMem(mb) {
+  if (!mb || mb <= 0) return '—';
+  if (mb >= 1024) return (mb / 1024).toFixed(2) + ' GB';
+  return Math.round(mb) + ' MB';
+}
+
+function formatUrlBadge(u) {
+  const isWorker = u.toLowerCase().includes('worker');
+  const cleanUrl = u.replace(/\\s*\\(.*?\\)\\s*/g, '').trim();
+  const label = u.replace(/^https?:\\/\\//, '');
+  const cls = isWorker ? 'badge worker' : 'badge url';
+  return `<a class="${cls}" href="${cleanUrl}" target="_blank" rel="noopener">${label} ↗</a>`;
+}
+
+async function fetchStatus() {
+  if (editingPortId) return;
+  try {
+    const res = await fetch('/api/status');
+    const data = await res.json();
+    render(data);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function startEditPort(id, folder, currentPort) {
+  editingPortId = id;
+  const cell = document.getElementById('port-cell-' + id);
+  if (!cell) return;
+  cell.innerHTML = `
+    <input type="number" min="1" max="65535" class="port-input" id="port-input-${id}" value="${currentPort}"
+      onkeydown="if(event.key==='Enter')savePort('${id}','${folder}',${currentPort}); if(event.key==='Escape')cancelEditPort();" />
+    <button class="primary" style="padding:3px 7px;font-size:11px" onclick="savePort('${id}','${folder}',${currentPort})">Save</button>
+    <button style="padding:3px 6px;font-size:11px" onclick="cancelEditPort()">✕</button>
+  `;
+  const inp = document.getElementById('port-input-' + id);
+  if (inp) { inp.focus(); inp.select(); }
+}
+
+function startEditCfPort(hostname, currentPort) {
+  const safeId = hostname.replace(/[^a-zA-Z0-9]/g, '_');
+  editingPortId = 'cf_' + safeId;
+  const el = document.getElementById('cf-target-' + safeId);
+  if (!el) return;
+  el.innerHTML = `
+    <span>localhost:</span>
+    <input type="number" min="1" max="65535" class="port-input" id="cf-input-${safeId}" value="${currentPort}"
+      onkeydown="if(event.key==='Enter')saveCfPort('${hostname}','${safeId}',${currentPort}); if(event.key==='Escape')cancelEditPort();" />
+    <button class="primary" style="padding:2px 6px;font-size:11px" onclick="saveCfPort('${hostname}','${safeId}',${currentPort})">Save</button>
+    <button style="padding:2px 5px;font-size:11px" onclick="cancelEditPort()">✕</button>
+  `;
+  const inp = document.getElementById('cf-input-' + safeId);
+  if (inp) { inp.focus(); inp.select(); }
+}
+
+function cancelEditPort() {
+  editingPortId = null;
+  fetchStatus();
+}
+
+async function savePort(id, folder, oldPort) {
+  const inp = document.getElementById('port-input-' + id);
+  if (!inp) return;
+  const newPort = parseInt(inp.value, 10);
+  editingPortId = null;
+  if (!newPort || newPort < 1 || newPort > 65535 || newPort === oldPort) {
+    fetchStatus();
+    return;
+  }
+  showToast(`Updating ${folder} (:${oldPort} → :${newPort}) + syncing Cloudflare...`);
+  try {
+    const res = await fetch('/api/port', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({folder, old_port: oldPort, new_port: newPort})
+    });
+    const out = await res.json();
+    showToast(out.message || 'Port updated');
+    setTimeout(fetchStatus, 1200);
+  } catch (e) {
+    showToast('Error: ' + e.message);
+    fetchStatus();
+  }
+}
+
+async function saveCfPort(hostname, safeId, oldPort) {
+  const inp = document.getElementById('cf-input-' + safeId);
+  if (!inp) return;
+  const newPort = parseInt(inp.value, 10);
+  editingPortId = null;
+  if (!newPort || newPort < 1 || newPort > 65535 || newPort === oldPort) {
+    fetchStatus();
+    return;
+  }
+  showToast(`Updating Cloudflare Tunnel ${hostname} → :${newPort}...`);
+  try {
+    const res = await fetch('/api/cf-port', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({hostname, new_port: newPort})
+    });
+    const out = await res.json();
+    showToast(out.message || 'Cloudflare Tunnel updated');
+    setTimeout(fetchStatus, 1500);
+  } catch (e) {
+    showToast('Error: ' + e.message);
+    fetchStatus();
+  }
+}
+
+function render(data) {
+  document.getElementById('lastUpdated').textContent = 'Updated ' + data.timestamp.split(' ')[1];
+  document.getElementById('confPath').textContent = data.conf_file;
+
+  const highMemServices = data.services.filter(s => s.running && s.mem_status === 'alert');
+  const warnMemServices = data.services.filter(s => s.running && s.mem_status === 'warn');
+
+  const memPill = document.getElementById('totalMemPill');
+  const dotCls = highMemServices.length ? 'red' : (warnMemServices.length ? 'amber' : 'green');
+  memPill.innerHTML = `<span class="dot ${dotCls}"></span><span>Total Server RAM: ${formatMem(data.total_mem_mb)}</span>`;
+
+  const banner = document.getElementById('memAlertBanner');
+  if (highMemServices.length) {
+    const names = highMemServices.map(s => `<strong>${s.folder}</strong> (${formatMem(s.mem_mb)})`).join(', ');
+    banner.innerHTML = `<div>🚨 <strong>High Memory Footprint (&gt; 1.5 GB):</strong> ${names}</div>
+                        <div style="font-size:12px;color:#ffdcd7">Use Restart on the row to reclaim memory</div>`;
+    banner.classList.add('visible');
+  } else {
+    banner.classList.remove('visible');
+  }
+
+  const cf = data.cloudflare;
+  const cfPill = document.getElementById('cfDaemonPill');
+  if (cf.running) {
+    cfPill.innerHTML = `<span class="dot green"></span><span>cloudflared Tunnel UP (PID ${cf.pid} · ${cf.uptime})</span>`;
+  } else {
+    cfPill.innerHTML = `<span class="dot red"></span><span>cloudflared Tunnel DOWN</span>`;
+  }
+  document.getElementById('cfVersion').textContent = cf.version ? `Tunnel Config v${cf.version}` : '';
+
+  const runningCount = data.services.filter(s => s.running).length;
+  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running locally · Alert threshold: 1.50 GB`;
+
+  const tbody = document.getElementById('servicesBody');
+  tbody.innerHTML = data.services.map(s => {
+    let statusHtml = '';
+    if (s.running) {
+      statusHtml = `<span class="badge up"><span class="dot green"></span>RUNNING</span>
+                    <div class="meta-small">PID ${s.pid} · up ${s.uptime}</div>`;
+    } else if (s.conflict) {
+      statusHtml = `<span class="badge conflict">PORT USED</span>
+                    <div class="meta-small">by PID ${s.conflict.pid}</div>`;
+    } else {
+      statusHtml = `<span class="badge down">STOPPED</span>`;
+    }
+
+    let memHtml = '<span style="color:var(--muted);font-size:12px">—</span>';
+    if (s.running) {
+      if (s.mem_status === 'alert') {
+        memHtml = `<span class="badge mem-alert">🚨 ${formatMem(s.mem_mb)} HIGH</span>
+                   <div class="meta-small">${s.proc_count} proc${s.proc_count > 1 ? 's' : ''} (&gt;1.5 GB)</div>`;
+      } else if (s.mem_status === 'warn') {
+        memHtml = `<span class="badge mem-warn">⚠️ ${formatMem(s.mem_mb)}</span>
+                   <div class="meta-small">${s.proc_count} proc${s.proc_count > 1 ? 's' : ''} (&gt;1.0 GB)</div>`;
+      } else {
+        memHtml = `<span class="badge mem-ok">${formatMem(s.mem_mb)}</span>
+                   <div class="meta-small">${s.proc_count} proc${s.proc_count > 1 ? 's' : ''}</div>`;
+      }
+    }
+
+    const urlsHtml = s.urls.map(formatUrlBadge).join('');
+
+    const cfHtml = (s.cloudflare_tunnel_hosts && s.cloudflare_tunnel_hosts.length)
+      ? s.cloudflare_tunnel_hosts.map(h =>
+          `<a class="badge cf" href="https://${h}" target="_blank" rel="noopener">⚡ ${h} → :${s.port}</a>`
+        ).join('')
+      : `<span style="color:var(--muted);font-size:12px">—</span>`;
+
+    let actionBtns = '';
+    if (s.is_self) {
+      actionBtns = `<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>`;
+    } else if (s.running) {
+      actionBtns = `<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>
+                    <button class="danger" onclick="doAction('stop', '${s.folder}', ${s.port}, this)">Stop</button>`;
+    } else {
+      actionBtns = `<button class="primary" onclick="doAction('start', '${s.folder}', ${s.port}, this)">Start</button>`;
+    }
+
+    const portHref = s.port === 80 ? 'http://localhost' : `http://localhost:${s.port}`;
+    const selfTag = s.is_self ? `<span class="self-tag">Dashboard</span>` : '';
+    const editPortBtn = s.is_self
+      ? ''
+      : `<button class="port-edit-btn" title="Change local & Cloudflare port" onclick="startEditPort('${s.id}', '${s.folder}', ${s.port})">✎</button>`;
+    const rowCls = (s.running && s.mem_status === 'alert') ? 'row-alert' : '';
+
+    return `<tr class="${rowCls}">
+      <td>
+        <div class="proj-name">${s.folder} ${selfTag}</div>
+        <div class="proj-cmd" title="${s.command}">${s.command}</div>
+      </td>
+      <td>${statusHtml}</td>
+      <td>${memHtml}</td>
+      <td>
+        <div class="port-cell" id="port-cell-${s.id}">
+          <a class="port-link" href="${portHref}" target="_blank">:${s.port}</a>
+          ${editPortBtn}
+        </div>
+      </td>
+      <td>${urlsHtml}</td>
+      <td>${cfHtml}</td>
+      <td>
+        <label class="toggle">
+          <input type="checkbox" ${s.autostart ? 'checked' : ''} ${s.is_self ? 'disabled' : ''} onchange="toggleAutostart('${s.folder}', ${s.port}, this.checked)">
+          <span>${s.autostart ? (s.is_self ? 'LaunchAgent' : 'On boot') : 'Off'}</span>
+        </label>
+      </td>
+      <td>
+        <div class="btn-group">
+          ${actionBtns}
+          <button onclick="openLogs('${s.folder}', ${s.port})">Logs</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+
+  const cfGrid = document.getElementById('cfGrid');
+  if (!cf.ingress || !cf.ingress.length) {
+    cfGrid.innerHTML = `<div style="color:var(--muted)">No ingress rules found.</div>`;
+  } else {
+    cfGrid.innerHTML = cf.ingress.map(r => {
+      const safeId = r.hostname.replace(/[^a-zA-Z0-9]/g, '_');
+      const badge = r.origin_up
+        ? `<span class="badge up">LIVE (${r.origin_cwd || 'PID ' + r.origin_pid})</span>`
+        : `<span class="badge down">ORIGIN OFF</span>`;
+      return `<div class="cf-item">
+        <div>
+          <a class="cf-host" href="https://${r.hostname}" target="_blank" rel="noopener">https://${r.hostname} ↗</a>
+          <div class="cf-target" id="cf-target-${safeId}">
+            <span>${r.service}</span>
+            <button class="port-edit-btn" title="Change Cloudflare Tunnel target port" onclick="startEditCfPort('${r.hostname}', ${r.port || 80})">✎</button>
+          </div>
+        </div>
+        <div>${badge}</div>
+      </div>`;
+    }).join('');
+  }
+}
+
+async function doAction(action, folder, port, btn) {
+  if (btn) btn.disabled = true;
+  showToast(`${action.toUpperCase()}: ${folder} (:${port})...`);
+  try {
+    const res = await fetch('/api/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action, folder, port})
+    });
+    const out = await res.json();
+    showToast(out.message || 'Done');
+    setTimeout(fetchStatus, 1000);
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  } finally {
+    if (btn) setTimeout(() => { btn.disabled = false; }, 1000);
+  }
+}
+
+async function toggleAutostart(folder, port, enabled) {
+  try {
+    const res = await fetch('/api/autostart', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({folder, port, enabled})
+    });
+    const out = await res.json();
+    showToast(out.message || 'Updated servers.conf');
+    fetchStatus();
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  }
+}
+
+async function openLogs(folder, port) {
+  document.getElementById('logModalTitle').textContent = `Logs — ${folder} (:${port})`;
+  document.getElementById('logModalContent').textContent = 'Loading...';
+  document.getElementById('logModal').classList.add('open');
+  try {
+    const res = await fetch(`/api/logs?folder=${encodeURIComponent(folder)}&port=${port}`);
+    const out = await res.json();
+    const box = document.getElementById('logModalContent');
+    box.textContent = out.logs || '(No log output yet)';
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    document.getElementById('logModalContent').textContent = 'Error loading logs: ' + e.message;
+  }
+}
+
+function closeLogs() {
+  document.getElementById('logModal').classList.remove('open');
+}
+
+fetchStatus();
+setInterval(fetchStatus, 5000);
+</script>
+</body>
+</html>
+"""
+
+
+class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class ControlHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html_str, status=200):
+        body = html_str.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            return self._send_html(DASHBOARD_HTML)
+
+        if parsed.path == "/api/status":
+            return self._send_json(build_status_payload())
+
+        if parsed.path == "/api/logs":
+            qs = parse_qs(parsed.query)
+            folder = (qs.get("folder") or [""])[0]
+            log_file = os.path.join(LOG_DIR, f"{slugify(folder)}.log")
+            if os.path.exists(log_file):
+                try:
+                    out = subprocess.check_output(
+                        ["tail", "-n", "120", log_file],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception as e:
+                    out = str(e)
+            else:
+                out = f"Log file {log_file} does not exist yet.\n(This process was started before server_control or hasn't been restarted via the dashboard yet.)"
+            return self._send_json({"logs": out})
+
+        self._send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {}
+
+        if parsed.path == "/api/action":
+            action = body.get("action")
+            folder = body.get("folder")
+            port = int(body.get("port", 0))
+            entries = parse_conf()
+            entry = next(
+                (e for e in entries if e["folder"] == folder and e["port"] == port),
+                None,
+            )
+            if not entry:
+                return self._send_json(
+                    {"ok": False, "message": f"Entry {folder}:{port} not found"},
+                    status=404,
+                )
+
+            if entry.get("is_self"):
+                if action == "restart":
+                    self._send_json(
+                        {"ok": True, "message": "Restarting localhost-control via launchd..."}
+                    )
+                    threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+                    return
+                return self._send_json(
+                    {"ok": False, "message": "Cannot stop dashboard from itself"},
+                    status=400,
+                )
+
+            if action == "stop":
+                ok, msg = stop_port(port, entry["id"])
+                return self._send_json({"ok": ok, "message": msg})
+            elif action == "start":
+                if port in get_listening_ports():
+                    stop_port(port)
+                ok, msg = start_service(entry)
+                return self._send_json({"ok": ok, "message": msg})
+            elif action == "restart":
+                stop_port(port, entry["id"])
+                ok, msg = start_service(entry)
+                return self._send_json({"ok": ok, "message": f"Restarted {folder} (:{port})"})
+
+        if parsed.path == "/api/autostart":
+            folder = body.get("folder")
+            port = int(body.get("port", 0))
+            enabled = bool(body.get("enabled"))
+            ok = set_autostart_in_conf(folder, port, enabled)
+            state_str = "enabled" if enabled else "disabled"
+            return self._send_json(
+                {
+                    "ok": ok,
+                    "message": f"Auto-start {state_str} for {folder} in servers.conf",
+                }
+            )
+
+        if parsed.path == "/api/port":
+            folder = body.get("folder")
+            old_port = int(body.get("old_port", 0))
+            new_port = int(body.get("new_port", 0))
+            if not (1 <= new_port <= 65535):
+                return self._send_json(
+                    {"ok": False, "message": "Invalid port number"}, status=400
+                )
+
+            entries = parse_conf()
+            old_entry = next(
+                (e for e in entries if e["folder"] == folder and e["port"] == old_port),
+                None,
+            )
+            if not old_entry:
+                return self._send_json(
+                    {"ok": False, "message": f"Entry {folder}:{old_port} not found"},
+                    status=404,
+                )
+
+            listening = get_listening_ports()
+            was_running = match_process_for_entry(old_entry, listening.get(old_port, [])) is not None
+
+            ok = set_port_in_conf(folder, old_port, new_port)
+            if not ok:
+                return self._send_json(
+                    {"ok": False, "message": "Failed to update servers.conf"}, status=500
+                )
+
+            entry_hosts = extract_entry_hostnames(old_entry)
+            cf_ok, cf_msg = False, ""
+            if entry_hosts:
+                cf_ok, cf_msg = update_cf_tunnel_ports(entry_hosts, new_port)
+
+            if was_running:
+                stop_port(old_port, old_entry["id"])
+                updated_entries = parse_conf()
+                new_entry = next(
+                    (e for e in updated_entries if e["folder"] == folder and e["port"] == new_port),
+                    None,
+                )
+                if new_entry:
+                    start_service(new_entry)
+
+            msg_parts = [f"Updated {folder} to :{new_port}"]
+            if was_running:
+                msg_parts.append("restarted service")
+            if cf_ok:
+                msg_parts.append(cf_msg)
+            return self._send_json({"ok": True, "message": " · ".join(msg_parts)})
+
+        if parsed.path == "/api/cf-port":
+            hostname = (body.get("hostname") or "").strip()
+            new_port = int(body.get("new_port", 0))
+            if not hostname or not (1 <= new_port <= 65535):
+                return self._send_json(
+                    {"ok": False, "message": "Invalid hostname or port"}, status=400
+                )
+            cf_ok, cf_msg = update_cf_tunnel_ports([hostname], new_port)
+            return self._send_json(
+                {"ok": cf_ok, "message": cf_msg}, status=200 if cf_ok else 500
+            )
+
+        self._send_json({"error": "Unknown endpoint"}, status=404)
+
+
+def main():
+    t = threading.Thread(target=supervisor_loop, daemon=True)
+    t.start()
+
+    server = ThreadedHTTPServer(("", DASHBOARD_PORT), ControlHandler)
+    print(
+        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Workspace Server Control listening on http://localhost (port {DASHBOARD_PORT})",
+        flush=True,
+    )
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
