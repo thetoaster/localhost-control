@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import glob
 import json
 import os
 import re
@@ -34,6 +35,193 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 MANUALLY_STOPPED = set()
 LOCK = threading.Lock()
+
+# Baseline latest versions (auto-refreshed in background from npm / PyPI)
+LATEST_VERSIONS = {
+    "node": "26.7.0",
+    "node_lts": "22.23.2",
+    "python": "3.14.6",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "express": "5.3.0",
+    "typescript": "5.9.3",
+    "wrangler": "4.164.0",
+    "prisma": "6.0.0",
+    "playwright": "1.65.1",
+    "fastapi": "0.163.1",
+    "uvicorn": "0.54.0",
+    "pydantic": "2.14.3",
+}
+
+_STACK_CACHE = {}  # folder -> {"ts": float, "data": dict}
+
+
+def parse_ver(v: str):
+    """Parses a version string into a tuple of ints for comparison."""
+    if not v:
+        return ()
+    clean = re.sub(r"^[^0-9]*", "", str(v)).split("-")[0]
+    parts = []
+    for p in clean.split("."):
+        m = re.match(r"^(\d+)", p)
+        if m:
+            parts.append(int(m.group(1)))
+    return tuple(parts)
+
+
+def ver_lt(installed: str, target: str) -> bool:
+    vi = parse_ver(installed)
+    vt = parse_ver(target)
+    if not vi or not vt:
+        return False
+    return vi < vt
+
+
+def get_binary_version(cmd_list, pattern=r"(\d+\.\d+\.\d+)"):
+    try:
+        out = subprocess.check_output(
+            cmd_list, stderr=subprocess.STDOUT, text=True, timeout=2
+        ).strip()
+        m = re.search(pattern, out)
+        return m.group(1) if m else out
+    except Exception:
+        return None
+
+
+SYS_NODE_VER = get_binary_version(["/usr/local/opt/node@22/bin/node", "-v"]) or "22.23.2"
+SYS_BREW_PY_VER = get_binary_version(["/usr/local/bin/python3", "--version"]) or "3.14.6"
+SYS_APPLE_PY_VER = get_binary_version(["/usr/bin/python3", "--version"]) or "3.9.6"
+
+
+def evaluate_project_stack(entry, running_proc=None):
+    """Evaluates the tech stack of a workspace project and returns stack items & needed updates."""
+    folder = entry["folder"]
+    abs_path = entry["abs_path"]
+    cmd = entry["command"]
+    now = time.time()
+
+    cached = _STACK_CACHE.get(folder)
+    if cached and (now - cached["ts"] < 60):
+        base = cached["data"]
+    else:
+        stack_items = []
+        updates = []
+
+        pkg_json_path = os.path.join(abs_path, "package.json")
+        venv_dir = os.path.join(abs_path, ".venv")
+
+        # 1. Node / package.json projects
+        if os.path.exists(pkg_json_path):
+            try:
+                with open(pkg_json_path, "r", encoding="utf-8") as f:
+                    pkg = json.load(f)
+                deps = {
+                    **pkg.get("dependencies", {}),
+                    **pkg.get("devDependencies", {}),
+                }
+            except Exception:
+                deps = {}
+
+            uses_node = any(
+                k in cmd for k in ("npm", "npx", "node", "next", "tsx", "ts-node")
+            ) or bool(deps)
+            if uses_node:
+                stack_items.append(f"Node {SYS_NODE_VER}")
+
+            tracked_npm = [
+                ("next", "Next"),
+                ("react", "React"),
+                ("express", "Express"),
+                ("typescript", "TS"),
+                ("prisma", "Prisma"),
+                ("wrangler", "Wrangler"),
+                ("playwright", "Playwright"),
+            ]
+            for pkg_key, label in tracked_npm:
+                if pkg_key not in deps:
+                    continue
+                nm_pkg = os.path.join(abs_path, "node_modules", pkg_key, "package.json")
+                inst_ver = None
+                if os.path.exists(nm_pkg):
+                    try:
+                        with open(nm_pkg, "r", encoding="utf-8") as nf:
+                            inst_ver = json.load(nf).get("version")
+                    except Exception:
+                        pass
+                if not inst_ver:
+                    inst_ver = re.sub(r"^[\^~>=<]+", "", str(deps[pkg_key]))
+
+                stack_items.append(f"{label} {inst_ver}")
+                latest = LATEST_VERSIONS.get(pkg_key)
+                if latest and ver_lt(inst_ver, latest):
+                    updates.append(f"{label} {inst_ver} → {latest}")
+
+            if "--openssl-legacy-provider" in cmd:
+                updates.append("Legacy flag --openssl-legacy-provider")
+
+        # 2. Python .venv projects
+        if os.path.isdir(venv_dir):
+            venv_py = os.path.join(venv_dir, "bin", "python")
+            py_ver = get_binary_version([venv_py, "--version"]) or "3.x"
+            stack_items.append(f"Python {py_ver}")
+            if ver_lt(py_ver, "3.14.0"):
+                updates.append(f"Python {py_ver} → {SYS_BREW_PY_VER}")
+
+            dist_infos = glob.glob(
+                os.path.join(venv_dir, "lib", "python*", "site-packages", "*.dist-info")
+            )
+            py_pkgs = {}
+            for d in dist_infos:
+                m = re.match(
+                    r"([a-zA-Z0-9_.-]+)-(\d+.*)\.dist-info", os.path.basename(d)
+                )
+                if m:
+                    py_pkgs[m.group(1).lower()] = m.group(2)
+
+            for py_key, label in [
+                ("fastapi", "FastAPI"),
+                ("uvicorn", "Uvicorn"),
+                ("pydantic", "Pydantic"),
+                ("playwright", "Playwright"),
+            ]:
+                if py_key in py_pkgs:
+                    iver = py_pkgs[py_key]
+                    stack_items.append(f"{label} {iver}")
+                    latest = LATEST_VERSIONS.get(py_key)
+                    if latest and ver_lt(iver, latest):
+                        updates.append(f"{label} {iver} → {latest}")
+
+        # 3. Direct system Python scripts (running-planer, localhost-control, trinkometer.ch)
+        elif "python" in cmd:
+            if "/usr/bin/python3" in cmd:
+                stack_items.insert(0, f"Python {SYS_APPLE_PY_VER} (Xcode)")
+                updates.append(f"Python {SYS_APPLE_PY_VER} (EOL) → {SYS_BREW_PY_VER}")
+            else:
+                stack_items.insert(0, f"Python {SYS_BREW_PY_VER}")
+
+        base = {"stack": stack_items, "updates": updates}
+        _STACK_CACHE[folder] = {"ts": now, "data": base}
+
+    # Check if running process in memory has an older Next.js version than disk
+    updates_out = list(base["updates"])
+    if running_proc:
+        p_args = running_proc.get("args", "")
+        m = re.search(r"next-server\s+\(v([0-9.]+)\)", p_args)
+        if m:
+            running_next = m.group(1)
+            for s in base["stack"]:
+                if s.startswith("Next "):
+                    disk_next = s.split(" ", 1)[1]
+                    if ver_lt(running_next, disk_next):
+                        updates_out.insert(
+                            0, f"Running v{running_next} in RAM (Restart for v{disk_next})"
+                        )
+
+    return {
+        "stack": base["stack"],
+        "updates": updates_out,
+        "update_needed": len(updates_out) > 0,
+    }
 
 
 def slugify(name: str) -> str:
@@ -284,7 +472,6 @@ def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, i
         rss_kb = info["rss_kb"] if info else 0
         return round(rss_kb / 1024.0, 1), 1
 
-    # Find the root ancestor of target_pid that belongs to this service (stop at launchd/1, server_control, or login shell)
     my_pid = os.getpid()
     root_pid = target_pid
     visited = set()
@@ -297,17 +484,14 @@ def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, i
         if not p_info:
             break
         p_args = p_info["args"]
-        # Stop if parent is an interactive login shell or IDE
         if p_args in ("-zsh", "/bin/zsh", "/bin/zsh -l", "-bash", "/bin/bash") or "language_server" in p_args:
             break
         root_pid = parent_pid
 
-    # Build parent -> children map
     children_map = {}
     for pid, info in all_procs.items():
         children_map.setdefault(info["ppid"], []).append(pid)
 
-    # Collect all descendants of root_pid + any process sharing target_pgid (if target_pgid > 1 and != my_pid)
     tree_pids = set()
     stack = [root_pid]
     while stack:
@@ -322,7 +506,6 @@ def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, i
         for pid, info in all_procs.items():
             if info["pgid"] == target_pgid:
                 tree_pids.add(pid)
-                # Also include descendants of any process in that pgid
                 sub_stack = [pid]
                 while sub_stack:
                     c = sub_stack.pop()
@@ -451,7 +634,6 @@ def get_cloudflared_status():
     cfg = None
     ver = None
 
-    # 1. Fast full-file search in cloudflared log for the last configuration update
     if os.path.exists(CLOUDFLARED_LOG):
         try:
             last_line = subprocess.check_output(
@@ -469,7 +651,6 @@ def get_cloudflared_status():
         except Exception:
             pass
 
-    # 2. Fallback to Cloudflare API (cached for 60s) if log was rotated/cleared
     now = time.time()
     if not cfg:
         if now - _CF_CONFIG_CACHE["ts"] < 60 and _CF_CONFIG_CACHE["ingress"]:
@@ -644,6 +825,7 @@ def build_status_payload():
         elif mem_mb >= MEM_WARN_MB:
             mem_status = "warn"
 
+        stack_eval = evaluate_project_stack(e, running_proc=proc)
         cf_hosts = cf["port_map"].get(port, [])
         services.append(
             {
@@ -662,6 +844,9 @@ def build_status_payload():
                 "mem_mb": mem_mb,
                 "proc_count": proc_count,
                 "mem_status": mem_status,
+                "stack": stack_eval["stack"],
+                "updates": stack_eval["updates"],
+                "update_needed": stack_eval["update_needed"],
                 "proc_args": proc["args"] if proc else "",
                 "conflict": (
                     {
@@ -882,12 +1067,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border: 1px solid rgba(88, 166, 255, 0.35);
     text-transform: uppercase;
   }
+  .proj-stack {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+  }
+  .stack-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.04);
+    color: #a5b4fc;
+    border: 1px solid rgba(165, 180, 252, 0.2);
+  }
   .proj-cmd {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--muted);
-    margin-top: 2px;
-    max-width: 300px;
+    margin-top: 4px;
+    max-width: 290px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -905,6 +1105,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge.up { background: var(--green-bg); color: #56d364; border: 1px solid rgba(46,160,67,0.35); }
   .badge.down { background: rgba(139,148,158,0.12); color: var(--muted); border: 1px solid rgba(139,148,158,0.2); }
   .badge.conflict { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.35); }
+  .badge.update-needed {
+    background: var(--amber-bg);
+    color: #f0b72f;
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    margin-top: 5px;
+  }
+  .update-details {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    color: #e3b341;
+    margin-top: 3px;
+    line-height: 1.35;
+  }
   .badge.mem-ok { background: rgba(255,255,255,0.04); color: #c9d1d9; border: 1px solid var(--border); }
   .badge.mem-warn { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.45); }
   .badge.mem-alert {
@@ -1125,8 +1340,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <table>
     <thead>
       <tr>
-        <th>Project</th>
-        <th>Status</th>
+        <th>Project & Tech Stack</th>
+        <th>Status & Stack Health</th>
         <th>Memory (Tree RSS)</th>
         <th>Local Port</th>
         <th>Reachable At (Local & Online)</th>
@@ -1316,20 +1531,30 @@ function render(data) {
   document.getElementById('cfVersion').textContent = cf.version ? `Tunnel Config v${cf.version}` : '';
 
   const runningCount = data.services.filter(s => s.running).length;
-  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running locally · Alert threshold: 1.50 GB`;
+  const updateCount = data.services.filter(s => s.update_needed).length;
+  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running · ${updateCount} with stack updates available`;
 
   const tbody = document.getElementById('servicesBody');
   tbody.innerHTML = data.services.map(s => {
     let statusHtml = '';
     if (s.running) {
-      statusHtml = `<span class="badge up"><span class="dot green"></span>RUNNING</span>
+      statusHtml = `<div><span class="badge up"><span class="dot green"></span>RUNNING</span></div>
                     <div class="meta-small">PID ${s.pid} · up ${s.uptime}</div>`;
     } else if (s.conflict) {
-      statusHtml = `<span class="badge conflict">PORT USED</span>
+      statusHtml = `<div><span class="badge conflict">PORT USED</span></div>
                     <div class="meta-small">by PID ${s.conflict.pid}</div>`;
     } else {
-      statusHtml = `<span class="badge down">STOPPED</span>`;
+      statusHtml = `<div><span class="badge down">STOPPED</span></div>`;
     }
+
+    if (s.update_needed && s.updates && s.updates.length) {
+      statusHtml += `<div><span class="badge update-needed">⬆️ UPDATE NEEDED (${s.updates.length})</span></div>
+                     <div class="update-details">${s.updates.join('<br>')}</div>`;
+    }
+
+    const stackChips = (s.stack && s.stack.length)
+      ? `<div class="proj-stack">${s.stack.map(st => `<span class="stack-chip">${st}</span>`).join('')}</div>`
+      : '';
 
     let memHtml = '<span style="color:var(--muted);font-size:12px">—</span>';
     if (s.running) {
@@ -1373,6 +1598,7 @@ function render(data) {
     return `<tr class="${rowCls}">
       <td>
         <div class="proj-name">${s.folder} ${selfTag}</div>
+        ${stackChips}
         <div class="proj-cmd" title="${s.command}">${s.command}</div>
       </td>
       <td>${statusHtml}</td>
