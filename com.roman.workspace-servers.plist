@@ -14,7 +14,7 @@
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>/usr/local/opt/node@22/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/roman/.local/bin:/Users/roman/.yarn/bin</string>
+		<string>/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/roman/.local/bin:/Users/roman/.yarn/bin</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

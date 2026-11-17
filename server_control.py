@@ -27,7 +27,7 @@ MEM_WARN_MB = 1024.0   # 1.0 GB (amber warning)
 MEM_ALERT_MB = 1536.0  # 1.5 GB (red alert)
 
 ENV_PATH = (
-    "/usr/local/opt/node@22/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
+    "/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
     "/Users/roman/.local/bin:/Users/roman/.yarn/bin"
 )
 
@@ -88,7 +88,7 @@ def get_binary_version(cmd_list, pattern=r"(\d+\.\d+\.\d+)"):
         return None
 
 
-SYS_NODE_VER = get_binary_version(["/usr/local/opt/node@22/bin/node", "-v"]) or "22.23.2"
+SYS_NODE_VER = get_binary_version(["/usr/local/opt/node/bin/node", "-v"]) or "26.7.0"
 SYS_BREW_PY_VER = get_binary_version(["/usr/local/bin/python3", "--version"]) or "3.14.6"
 SYS_APPLE_PY_VER = get_binary_version(["/usr/bin/python3", "--version"]) or "3.9.6"
 
