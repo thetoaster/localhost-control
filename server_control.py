@@ -36,7 +36,7 @@ os.makedirs(LOG_DIR, exist_ok=True)
 MANUALLY_STOPPED = set()
 LOCK = threading.Lock()
 
-# Baseline latest versions (auto-refreshed in background from npm / PyPI)
+# Baseline latest versions
 LATEST_VERSIONS = {
     "node": "26.7.0",
     "node_lts": "22.23.2",
@@ -57,7 +57,6 @@ _STACK_CACHE = {}  # folder -> {"ts": float, "data": dict}
 
 
 def parse_ver(v: str):
-    """Parses a version string into a tuple of ints for comparison."""
     if not v:
         return ()
     clean = re.sub(r"^[^0-9]*", "", str(v)).split("-")[0]
@@ -93,6 +92,44 @@ SYS_BREW_PY_VER = get_binary_version(["/usr/local/bin/python3", "--version"]) or
 SYS_APPLE_PY_VER = get_binary_version(["/usr/bin/python3", "--version"]) or "3.9.6"
 
 
+def detect_mode(cmd: str) -> str:
+    """Detects whether a command is 'dev' or 'prod'."""
+    if "next dev" in cmd or "--reload" in cmd or "NODE_ENV=development" in cmd:
+        return "dev"
+    return "prod"
+
+
+def convert_command_for_mode(folder: str, cmd: str, target_mode: str) -> str:
+    """Converts a service's startup command between dev and prod modes."""
+    target = target_mode.lower()
+    # 1. Next.js projects
+    if "next " in cmd:
+        if target == "prod":
+            # Replace `next dev (--turbopack)` with auto-build if needed + `next start`
+            if folder == "social fitness":
+                return "./node_modules/.bin/tsx src/db/seed.ts && ([ -f .next/BUILD_ID ] || ./node_modules/.bin/next build) && ./node_modules/.bin/next start -p $PORT"
+            return "([ -f .next/BUILD_ID ] || ./node_modules/.bin/next build) && ./node_modules/.bin/next start -p $PORT"
+        else:
+            if folder == "social fitness":
+                return "./node_modules/.bin/tsx src/db/seed.ts && ./node_modules/.bin/next dev --turbopack -p $PORT"
+            return "./node_modules/.bin/next dev -p $PORT"
+
+    # 2. Uvicorn projects
+    if "uvicorn" in cmd:
+        if target == "prod":
+            return re.sub(r"\s+--reload\b", "", cmd)
+        else:
+            if "--reload" not in cmd:
+                return re.sub(r"(uvicorn\s+\S+)", r"\1 --reload", cmd, count=1)
+            return cmd
+
+    # 3. Generic Node / Python projects (toggle NODE_ENV prefix)
+    clean_cmd = re.sub(r"^NODE_ENV=(development|production)\s+", "", cmd)
+    if target == "dev":
+        return f"NODE_ENV=development {clean_cmd}"
+    return clean_cmd
+
+
 def evaluate_project_stack(entry, running_proc=None):
     """Evaluates the tech stack of a workspace project and returns stack items & needed updates."""
     folder = entry["folder"]
@@ -110,7 +147,6 @@ def evaluate_project_stack(entry, running_proc=None):
         pkg_json_path = os.path.join(abs_path, "package.json")
         venv_dir = os.path.join(abs_path, ".venv")
 
-        # 1. Node / package.json projects
         if os.path.exists(pkg_json_path):
             try:
                 with open(pkg_json_path, "r", encoding="utf-8") as f:
@@ -159,7 +195,6 @@ def evaluate_project_stack(entry, running_proc=None):
             if "--openssl-legacy-provider" in cmd:
                 updates.append("Legacy flag --openssl-legacy-provider")
 
-        # 2. Python .venv projects
         if os.path.isdir(venv_dir):
             venv_py = os.path.join(venv_dir, "bin", "python")
             py_ver = get_binary_version([venv_py, "--version"]) or "3.x"
@@ -191,7 +226,6 @@ def evaluate_project_stack(entry, running_proc=None):
                     if latest and ver_lt(iver, latest):
                         updates.append(f"{label} {iver} → {latest}")
 
-        # 3. Direct system Python scripts (running-planer, localhost-control, trinkometer.ch)
         elif "python" in cmd:
             if "/usr/bin/python3" in cmd:
                 stack_items.insert(0, f"Python {SYS_APPLE_PY_VER} (Xcode)")
@@ -202,7 +236,6 @@ def evaluate_project_stack(entry, running_proc=None):
         base = {"stack": stack_items, "updates": updates}
         _STACK_CACHE[folder] = {"ts": now, "data": base}
 
-    # Check if running process in memory has an older Next.js version than disk
     updates_out = list(base["updates"])
     if running_proc:
         p_args = running_proc.get("args", "")
@@ -229,7 +262,6 @@ def slugify(name: str) -> str:
 
 
 def get_cf_credentials():
-    """Extracts accountID and apiToken from ~/.cloudflared/cert.pem."""
     if not os.path.exists(CLOUDFLARED_CERT):
         return None, None
     try:
@@ -243,7 +275,6 @@ def get_cf_credentials():
 
 
 def fetch_cf_tunnel_config():
-    """Fetches live tunnel configuration from Cloudflare API if possible."""
     acc_id, token = get_cf_credentials()
     if not acc_id or not token:
         return None
@@ -266,7 +297,6 @@ def fetch_cf_tunnel_config():
 
 
 def update_cf_tunnel_ports(hostnames_to_update, new_port: int):
-    """Updates Cloudflare Zero Trust Tunnel ingress rules for the given hostnames to new_port."""
     if not hostnames_to_update:
         return False, "No tunnel hostnames to update"
     acc_id, token = get_cf_credentials()
@@ -318,7 +348,6 @@ def update_cf_tunnel_ports(hostnames_to_update, new_port: int):
 
 
 def extract_entry_hostnames(entry):
-    """Extracts public hostnames configured for a project in servers.conf (excluding Workers)."""
     hosts = []
     for u in entry.get("urls", []):
         if "worker" in u.lower():
@@ -355,6 +384,7 @@ def parse_conf():
             except ValueError:
                 continue
             urls = [u.strip() for u in reachable.split(",") if u.strip()]
+            mode = detect_mode(command)
             entries.append(
                 {
                     "id": f"{slugify(folder)}_{port}",
@@ -365,6 +395,7 @@ def parse_conf():
                     "reachable": reachable,
                     "urls": urls,
                     "command": command,
+                    "mode": mode,
                     "log_file": os.path.join(LOG_DIR, f"{slugify(folder)}.log"),
                     "is_self": (port == DASHBOARD_PORT or folder == "localhost-control"),
                 }
@@ -399,6 +430,39 @@ def set_autostart_in_conf(folder: str, port: int, enabled: bool):
         with open(CONF_FILE, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
     return updated
+
+
+def set_mode_in_conf(folder: str, port: int, target_mode: str):
+    if not os.path.exists(CONF_FILE):
+        return False, ""
+    with open(CONF_FILE, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    new_lines = []
+    updated = False
+    new_cmd = ""
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            new_lines.append(raw_line)
+            continue
+        parts = [p.strip() for p in stripped.split("|")]
+        if len(parts) >= 5 and parts[1] == folder and parts[2] == str(port):
+            old_cmd = "|".join(parts[4:]).strip()
+            new_cmd = convert_command_for_mode(folder, old_cmd, target_mode)
+            a_str = f"{parts[0]:<3}"
+            new_lines.append(
+                f"{a_str} | {parts[1]:<27} | {parts[2]:<4} | {parts[3]:<76} | {new_cmd}\n"
+            )
+            updated = True
+        else:
+            new_lines.append(raw_line)
+
+    if updated:
+        with open(CONF_FILE, "w", encoding="utf-8") as f:
+            f.writelines(new_lines)
+        _STACK_CACHE.pop(folder, None)
+    return updated, new_cmd
 
 
 def set_port_in_conf(folder: str, old_port: int, new_port: int):
@@ -439,7 +503,6 @@ def set_port_in_conf(folder: str, old_port: int, new_port: int):
 
 
 def get_all_process_table():
-    """Returns dict of all system processes: pid -> {pid, ppid, pgid, rss_kb, etime, args}"""
     procs = {}
     try:
         ps_out = subprocess.check_output(
@@ -466,7 +529,6 @@ def get_all_process_table():
 
 
 def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, is_self: bool = False):
-    """Computes total RSS memory (in MB) and process count for a service's process tree/group."""
     if is_self:
         info = all_procs.get(target_pid)
         rss_kb = info["rss_kb"] if info else 0
@@ -519,7 +581,6 @@ def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, i
 
 
 def get_listening_ports(all_procs=None):
-    """Returns dict: port -> list of process dicts {pid, ppid, pgid, cmd, cwd, args, uptime, mem_mb, proc_count}"""
     result = {}
     if all_procs is None:
         all_procs = get_all_process_table()
@@ -600,7 +661,6 @@ _CF_CONFIG_CACHE = {"ts": 0.0, "version": None, "ingress": []}
 
 
 def get_cloudflared_status():
-    """Returns dict with cloudflared process status and latest ingress rules."""
     status = {
         "running": False,
         "pid": None,
@@ -713,11 +773,12 @@ def start_service(entry):
     env = os.environ.copy()
     env["PATH"] = ENV_PATH + ":" + env.get("PATH", "")
     env["PORT"] = str(entry["port"])
+    env["NODE_ENV"] = "production" if entry.get("mode") == "prod" else "development"
 
     log_path = entry["log_file"]
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(
-            f"\n--- [{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting: {entry['command']} (port {entry['port']}) ---\n"
+            f"\n--- [{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting ({entry.get('mode', 'dev').upper()}): {entry['command']} (port {entry['port']}) ---\n"
         )
         lf.flush()
         subprocess.Popen(
@@ -729,7 +790,7 @@ def start_service(entry):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    return True, f"Started {entry['folder']} on port {entry['port']}"
+    return True, f"Started {entry['folder']} ({entry.get('mode', 'dev').upper()}) on :{entry['port']}"
 
 
 def stop_port(port: int, entry_id: str = None):
@@ -833,6 +894,7 @@ def build_status_payload():
                 "folder": e["folder"],
                 "port": port,
                 "autostart": e["autostart"],
+                "mode": e["mode"],
                 "is_self": e["is_self"],
                 "manually_stopped": e["id"] in MANUALLY_STOPPED,
                 "command": e["command"],
@@ -888,7 +950,6 @@ def build_status_payload():
 
 
 def supervisor_loop():
-    """Background loop that ensures all autostart=on services are running."""
     while True:
         try:
             entries = parse_conf()
@@ -1050,13 +1111,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   tr:hover td { background: var(--card-hover); }
   tr.row-alert td { background: rgba(248, 81, 73, 0.06); }
 
+  .proj-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .chevron {
+    font-size: 11px;
+    color: var(--muted);
+    width: 12px;
+    display: inline-block;
+    transition: transform 0.15s ease;
+  }
+  .chevron.open {
+    transform: rotate(90deg);
+    color: var(--blue);
+  }
   .proj-name {
     font-weight: 600;
     color: var(--text);
     font-size: 14px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  }
+  .proj-header:hover .proj-name {
+    color: var(--blue);
   }
   .self-tag {
     font-size: 10px;
@@ -1071,7 +1150,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    margin-top: 5px;
+    margin-top: 6px;
+    padding-left: 18px;
   }
   .stack-chip {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1087,10 +1167,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 11px;
     color: var(--muted);
     margin-top: 4px;
-    max-width: 290px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    padding-left: 18px;
+    max-width: 340px;
+    word-break: break-all;
+    white-space: normal;
   }
   .badge {
     display: inline-flex;
@@ -1112,12 +1192,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 10.5px;
     padding: 2px 7px;
     margin-top: 5px;
+    cursor: pointer;
+  }
+  .badge.update-needed:hover {
+    background: rgba(210, 153, 34, 0.28);
   }
   .update-details {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10.5px;
     color: #e3b341;
-    margin-top: 3px;
+    margin-top: 4px;
     line-height: 1.35;
   }
   .badge.mem-ok { background: rgba(255,255,255,0.04); color: #c9d1d9; border: 1px solid var(--border); }
@@ -1179,6 +1263,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     margin-top: 2px;
+  }
+
+  .actions-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mode-switch {
+    display: inline-flex;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: #0d131f;
+    overflow: hidden;
+  }
+  .mode-btn {
+    padding: 4px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .mode-btn:hover {
+    color: var(--text);
+    background: rgba(255,255,255,0.04);
+  }
+  .mode-btn.active-dev {
+    background: rgba(88, 166, 255, 0.22);
+    color: #79c0ff;
+  }
+  .mode-btn.active-prod {
+    background: rgba(46, 160, 67, 0.25);
+    color: #7ee787;
   }
 
   .btn-group {
@@ -1315,6 +1436,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="sub" id="confPath">/Users/roman/workspace/localhost-control/servers.conf</div>
   </div>
   <div class="top-badges">
+    <label class="pill toggle" title="Toggle tech stack, startup commands, and update paths for all rows">
+      <input type="checkbox" id="fullDetailsToggle" onchange="toggleFullDetails(this.checked)">
+      <span>Full Details</span>
+    </label>
     <div class="pill" id="totalMemPill">
       <span>RAM: —</span>
     </div>
@@ -1332,7 +1457,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div class="alert-banner" id="memAlertBanner"></div>
 
 <div class="section-title">
-  <span>Configured Workspace Projects (servers.conf)</span>
+  <span>Configured Workspace Projects (click any project to expand details)</span>
   <span id="runningSummary"></span>
 </div>
 
@@ -1340,14 +1465,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <table>
     <thead>
       <tr>
-        <th>Project & Tech Stack</th>
-        <th>Status & Stack Health</th>
+        <th>Project</th>
+        <th>Status</th>
         <th>Memory (Tree RSS)</th>
         <th>Local Port</th>
         <th>Reachable At (Local & Online)</th>
         <th>Cloudflare Tunnel Match</th>
         <th>Auto-Start</th>
-        <th>Actions</th>
+        <th>Mode & Actions</th>
       </tr>
     </thead>
     <tbody id="servicesBody">
@@ -1381,6 +1506,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 let editingPortId = null;
+let showFullDetails = localStorage.getItem('lc_full_details') === '1';
+let expandedRows = new Set();
+let lastData = null;
+
+document.getElementById('fullDetailsToggle').checked = showFullDetails;
+
+function toggleFullDetails(checked) {
+  showFullDetails = checked;
+  localStorage.setItem('lc_full_details', checked ? '1' : '0');
+  if (lastData) render(lastData);
+}
+
+function toggleRowExpand(id) {
+  if (expandedRows.has(id)) {
+    expandedRows.delete(id);
+  } else {
+    expandedRows.add(id);
+  }
+  if (lastData) render(lastData);
+}
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -1409,6 +1554,7 @@ async function fetchStatus() {
   try {
     const res = await fetch('/api/status');
     const data = await res.json();
+    lastData = data;
     render(data);
   } catch (e) {
     console.error(e);
@@ -1500,6 +1646,22 @@ async function saveCfPort(hostname, safeId, oldPort) {
   }
 }
 
+async function setServiceMode(folder, port, mode) {
+  showToast(`Switching ${folder} to ${mode.toUpperCase()} mode...`);
+  try {
+    const res = await fetch('/api/mode', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({folder, port, mode})
+    });
+    const out = await res.json();
+    showToast(out.message || `Switched to ${mode.toUpperCase()}`);
+    setTimeout(fetchStatus, 1200);
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  }
+}
+
 function render(data) {
   document.getElementById('lastUpdated').textContent = 'Updated ' + data.timestamp.split(' ')[1];
   document.getElementById('confPath').textContent = data.conf_file;
@@ -1515,7 +1677,7 @@ function render(data) {
   if (highMemServices.length) {
     const names = highMemServices.map(s => `<strong>${s.folder}</strong> (${formatMem(s.mem_mb)})`).join(', ');
     banner.innerHTML = `<div>🚨 <strong>High Memory Footprint (&gt; 1.5 GB):</strong> ${names}</div>
-                        <div style="font-size:12px;color:#ffdcd7">Use Restart on the row to reclaim memory</div>`;
+                        <div style="font-size:12px;color:#ffdcd7">Switch to PROD mode or click Restart to reclaim memory</div>`;
     banner.classList.add('visible');
   } else {
     banner.classList.remove('visible');
@@ -1532,10 +1694,12 @@ function render(data) {
 
   const runningCount = data.services.filter(s => s.running).length;
   const updateCount = data.services.filter(s => s.update_needed).length;
-  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running · ${updateCount} with stack updates available`;
+  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running · ${updateCount} with updates available`;
 
   const tbody = document.getElementById('servicesBody');
   tbody.innerHTML = data.services.map(s => {
+    const isExpanded = showFullDetails || expandedRows.has(s.id);
+
     let statusHtml = '';
     if (s.running) {
       statusHtml = `<div><span class="badge up"><span class="dot green"></span>RUNNING</span></div>
@@ -1548,12 +1712,17 @@ function render(data) {
     }
 
     if (s.update_needed && s.updates && s.updates.length) {
-      statusHtml += `<div><span class="badge update-needed">⬆️ UPDATE NEEDED (${s.updates.length})</span></div>
-                     <div class="update-details">${s.updates.join('<br>')}</div>`;
+      statusHtml += `<div><span class="badge update-needed" title="Click to toggle update path details" onclick="toggleRowExpand('${s.id}')">⬆️ UPDATE NEEDED</span></div>`;
+      if (isExpanded) {
+        statusHtml += `<div class="update-details">${s.updates.join('<br>')}</div>`;
+      }
     }
 
-    const stackChips = (s.stack && s.stack.length)
+    const stackChips = (isExpanded && s.stack && s.stack.length)
       ? `<div class="proj-stack">${s.stack.map(st => `<span class="stack-chip">${st}</span>`).join('')}</div>`
+      : '';
+    const cmdHtml = isExpanded
+      ? `<div class="proj-cmd" title="${s.command}">${s.command}</div>`
       : '';
 
     let memHtml = '<span style="color:var(--muted);font-size:12px">—</span>';
@@ -1578,6 +1747,13 @@ function render(data) {
         ).join('')
       : `<span style="color:var(--muted);font-size:12px">—</span>`;
 
+    const modeSwitchHtml = s.is_self
+      ? ''
+      : `<div class="mode-switch" title="DEV = hot reload for fast changes · PROD = low RAM for regular use">
+           <button class="mode-btn ${s.mode === 'dev' ? 'active-dev' : ''}" onclick="setServiceMode('${s.folder}', ${s.port}, 'dev')">DEV</button>
+           <button class="mode-btn ${s.mode === 'prod' ? 'active-prod' : ''}" onclick="setServiceMode('${s.folder}', ${s.port}, 'prod')">PROD</button>
+         </div>`;
+
     let actionBtns = '';
     if (s.is_self) {
       actionBtns = `<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>`;
@@ -1597,9 +1773,13 @@ function render(data) {
 
     return `<tr class="${rowCls}">
       <td>
-        <div class="proj-name">${s.folder} ${selfTag}</div>
+        <div class="proj-header" onclick="toggleRowExpand('${s.id}')" title="Click to toggle tech stack, command, and update details">
+          <span class="chevron ${isExpanded ? 'open' : ''}">▸</span>
+          <span class="proj-name">${s.folder}</span>
+          ${selfTag}
+        </div>
         ${stackChips}
-        <div class="proj-cmd" title="${s.command}">${s.command}</div>
+        ${cmdHtml}
       </td>
       <td>${statusHtml}</td>
       <td>${memHtml}</td>
@@ -1618,9 +1798,12 @@ function render(data) {
         </label>
       </td>
       <td>
-        <div class="btn-group">
-          ${actionBtns}
-          <button onclick="openLogs('${s.folder}', ${s.port})">Logs</button>
+        <div class="actions-wrap">
+          ${modeSwitchHtml}
+          <div class="btn-group">
+            ${actionBtns}
+            <button onclick="openLogs('${s.folder}', ${s.port})">Logs</button>
+          </div>
         </div>
       </td>
     </tr>`;
@@ -1778,7 +1961,12 @@ class ControlHandler(BaseHTTPRequestHandler):
             port = int(body.get("port", 0))
             entries = parse_conf()
             entry = next(
-                (e for e in entries if e["folder"] == folder and e["port"] == port),
+                (
+                    e
+                    for e in entries
+                    if (folder and e["folder"] == folder and (not port or e["port"] == port))
+                    or (not folder and port and e["port"] == port)
+                ),
                 None,
             )
             if not entry:
@@ -1787,6 +1975,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                     status=404,
                 )
 
+            port = entry["port"]
             if entry.get("is_self"):
                 if action == "restart":
                     self._send_json(
@@ -1810,7 +1999,58 @@ class ControlHandler(BaseHTTPRequestHandler):
             elif action == "restart":
                 stop_port(port, entry["id"])
                 ok, msg = start_service(entry)
-                return self._send_json({"ok": ok, "message": f"Restarted {folder} (:{port})"})
+                return self._send_json({"ok": ok, "message": f"Restarted {entry['folder']} (:{port})"})
+
+        if parsed.path == "/api/mode":
+            folder = body.get("folder")
+            port = int(body.get("port", 0))
+            target_mode = (body.get("mode") or "dev").lower()
+            if target_mode not in ("dev", "prod"):
+                return self._send_json({"ok": False, "message": "Invalid mode"}, status=400)
+
+            entries = parse_conf()
+            entry = next(
+                (e for e in entries if e["folder"] == folder and e["port"] == port),
+                None,
+            )
+            if not entry:
+                return self._send_json(
+                    {"ok": False, "message": f"Entry {folder}:{port} not found"},
+                    status=404,
+                )
+
+            listening = get_listening_ports()
+            was_running = match_process_for_entry(entry, listening.get(port, [])) is not None
+
+            ok, _ = set_mode_in_conf(folder, port, target_mode)
+            if not ok:
+                return self._send_json(
+                    {"ok": False, "message": "Failed to update mode in servers.conf"},
+                    status=500,
+                )
+
+            if was_running:
+                stop_port(port, entry["id"])
+                updated_entries = parse_conf()
+                new_entry = next(
+                    (e for e in updated_entries if e["folder"] == folder and e["port"] == port),
+                    None,
+                )
+                if new_entry:
+                    start_service(new_entry)
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "message": f"Switched {folder} to {target_mode.upper()} mode and restarted",
+                    }
+                )
+
+            return self._send_json(
+                {
+                    "ok": True,
+                    "message": f"Switched {folder} to {target_mode.upper()} mode in servers.conf",
+                }
+            )
 
         if parsed.path == "/api/autostart":
             folder = body.get("folder")
