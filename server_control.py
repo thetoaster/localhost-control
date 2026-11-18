@@ -548,7 +548,21 @@ def compute_tree_memory_mb(target_pid: int, target_pgid: int, all_procs: dict, i
         if not p_info:
             break
         p_args = p_info["args"]
-        if p_args in ("-zsh", "/bin/zsh", "/bin/zsh -l", "-bash", "/bin/bash") or "language_server" in p_args:
+        if (
+            p_args in ("-zsh", "/bin/zsh", "/bin/zsh -l", "-bash", "/bin/bash")
+            or any(
+                h in p_args
+                for h in (
+                    "language_server",
+                    "Antigravity",
+                    "Electron",
+                    "claude",
+                    "codex",
+                    "Terminal.app",
+                    "shell-snapshot",
+                )
+            )
+        ):
             break
         root_pid = parent_pid
 
