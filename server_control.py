@@ -27,7 +27,7 @@ MEM_WARN_MB = 1024.0   # 1.0 GB (amber warning)
 MEM_ALERT_MB = 1536.0  # 1.5 GB (red alert)
 
 ENV_PATH = (
-    "/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
+    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
     "/Users/roman/.local/bin:/Users/roman/.yarn/bin"
 )
 
@@ -126,6 +126,8 @@ def convert_command_for_mode(folder: str, cmd: str, target_mode: str) -> str:
     # 3. Generic Node / Python projects (toggle NODE_ENV prefix)
     clean_cmd = re.sub(r"^NODE_ENV=(development|production)\s+", "", cmd)
     if target == "dev":
+        if "scripts/dev.mjs" in clean_cmd:
+            return clean_cmd
         return f"NODE_ENV=development {clean_cmd}"
     return clean_cmd
 
@@ -863,6 +865,7 @@ def build_status_payload():
 
     services = []
     total_mem_mb = 0.0
+    claimed_ports = set()
 
     for e in entries:
         port = e["port"]
@@ -879,6 +882,7 @@ def build_status_payload():
         proc_count = proc["proc_count"] if proc else 0
         if proc:
             total_mem_mb += mem_mb
+            claimed_ports.add(port)
 
         mem_status = "normal"
         if mem_mb >= MEM_ALERT_MB:
@@ -896,6 +900,7 @@ def build_status_payload():
                 "autostart": e["autostart"],
                 "mode": e["mode"],
                 "is_self": e["is_self"],
+                "unregistered": False,
                 "manually_stopped": e["id"] in MANUALLY_STOPPED,
                 "command": e["command"],
                 "urls": e["urls"],
@@ -922,6 +927,60 @@ def build_status_payload():
                 "cloudflare_tunnel_hosts": cf_hosts,
             }
         )
+
+    # Auto-detect any running server inside /Users/roman/workspace/<project> not yet in servers.conf
+    configured_folders = {e["folder"] for e in entries}
+    for port, procs in sorted(listening.items()):
+        if port in claimed_ports or port == DASHBOARD_PORT:
+            continue
+        for p in procs:
+            cwd = os.path.normpath(p.get("cwd") or "")
+            args = p.get("args") or ""
+            if not cwd.startswith(WORKSPACE_DIR + "/"):
+                continue
+            if "agy " in args or "language_server" in args or "codex" in args:
+                continue
+            rel_parts = os.path.relpath(cwd, WORKSPACE_DIR).split(os.sep)
+            folder = rel_parts[0]
+            if folder in configured_folders or folder.startswith("."):
+                continue
+            mem_mb = p.get("mem_mb", 0.0)
+            total_mem_mb += mem_mb
+            mem_status = "alert" if mem_mb >= MEM_ALERT_MB else ("warn" if mem_mb >= MEM_WARN_MB else "normal")
+            temp_entry = {
+                "folder": folder,
+                "abs_path": os.path.join(WORKSPACE_DIR, folder),
+                "command": args,
+            }
+            stack_eval = evaluate_project_stack(temp_entry, running_proc=p)
+            services.append(
+                {
+                    "id": f"auto_{slugify(folder)}_{port}",
+                    "folder": folder,
+                    "port": port,
+                    "autostart": False,
+                    "mode": detect_mode(args),
+                    "is_self": False,
+                    "unregistered": True,
+                    "manually_stopped": False,
+                    "command": args,
+                    "urls": [f"http://localhost:{port}"],
+                    "reachable": f"http://localhost:{port}",
+                    "running": True,
+                    "pid": p["pid"],
+                    "uptime": p["uptime"],
+                    "mem_mb": mem_mb,
+                    "proc_count": p.get("proc_count", 1),
+                    "mem_status": mem_status,
+                    "stack": stack_eval["stack"],
+                    "updates": stack_eval["updates"],
+                    "update_needed": stack_eval["update_needed"],
+                    "proc_args": args,
+                    "conflict": None,
+                    "cloudflare_tunnel_hosts": cf["port_map"].get(port, []),
+                }
+            )
+            break
 
     for rule in cf["ingress"]:
         rport = rule.get("port")
