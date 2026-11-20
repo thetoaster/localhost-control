@@ -945,14 +945,18 @@ def build_status_payload():
     # Auto-detect any running server inside /Users/roman/workspace/<project> not yet in servers.conf
     configured_folders = {e["folder"] for e in entries}
     for port, procs in sorted(listening.items()):
-        if port in claimed_ports or port == DASHBOARD_PORT:
+        if port in claimed_ports or port == DASHBOARD_PORT or port >= 49152:
             continue
         for p in procs:
             cwd = os.path.normpath(p.get("cwd") or "")
             args = p.get("args") or ""
+            cmd_name = (p.get("cmd") or "").lower()
             if not cwd.startswith(WORKSPACE_DIR + "/"):
                 continue
-            if "agy " in args or "language_server" in args or "codex" in args:
+            if cmd_name in ("claude", "agy", "codex", "language_", "electron") or any(
+                k in args.lower()
+                for k in ("agy ", "language_server", "codex", "claude.app", "claude-code", "antigravity")
+            ):
                 continue
             rel_parts = os.path.relpath(cwd, WORKSPACE_DIR).split(os.sep)
             folder = rel_parts[0]
