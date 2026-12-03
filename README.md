@@ -64,6 +64,7 @@ Credentials are read locally from `~/.cloudflared/cert.pem` (if present).
 
 ## Features
 - **Zero Python dependencies** — uses only the Python 3 standard library (`http.server`, `subprocess`, `threading`, `urllib`).
+- **Self-update via GitHub Releases** — checks once every 24h for new releases and shows a 1-click **Update** button in the `localhost-control` row (fast-forwards to the release tag and restarts only the dashboard; running services stay untouched and manually stopped services stay stopped).
 - **Process-tree memory monitor** — aggregates RSS across child processes with amber (1.0 GB) and red (1.5 GB) alerts.
 - **DEV / PROD toggle** — switches Next.js, Uvicorn, and Node/Python commands between dev and prod modes and restarts cleanly.
 - **Live log viewer** — inspect the last 120 lines of each service's log directly in the browser (`logs/<project>.log`).

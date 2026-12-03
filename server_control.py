@@ -13,6 +13,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
+VERSION = "1.0.0"
+GITHUB_REPO = os.environ.get("LOCALHOST_CONTROL_REPO", "thetoaster/localhost-control")
+UPDATE_CHECK_INTERVAL = 86400  # Check GitHub releases once every 24h
+STATE_FILE = "/tmp/localhost-control-state.json"
+
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -59,6 +64,135 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 MANUALLY_STOPPED = set()
 LOCK = threading.Lock()
+_SELF_UPDATE = {
+    "current_version": VERSION,
+    "latest_version": None,
+    "tag": None,
+    "release_url": None,
+    "update_available": False,
+    "checked_at": 0.0,
+}
+
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        items = data.get("manually_stopped", [])
+        if isinstance(items, list):
+            with LOCK:
+                MANUALLY_STOPPED.update(str(x) for x in items)
+    except Exception:
+        pass
+
+
+def save_state():
+    try:
+        with LOCK:
+            items = sorted(MANUALLY_STOPPED)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"manually_stopped": items}, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def check_self_update():
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"localhost-control/{VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        tag = (data.get("tag_name") or "").strip()
+        latest_ver = tag.lstrip("vV")
+        release_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"
+        available = bool(latest_ver and ver_lt(VERSION, latest_ver))
+        with LOCK:
+            _SELF_UPDATE.update(
+                {
+                    "current_version": VERSION,
+                    "latest_version": latest_ver or None,
+                    "tag": tag or None,
+                    "release_url": release_url,
+                    "update_available": available,
+                    "checked_at": time.time(),
+                }
+            )
+    except Exception:
+        with LOCK:
+            _SELF_UPDATE["checked_at"] = time.time()
+
+
+def get_self_update_info():
+    with LOCK:
+        return dict(_SELF_UPDATE)
+
+
+def update_check_loop():
+    time.sleep(3)
+    while True:
+        try:
+            check_self_update()
+        except Exception:
+            pass
+        time.sleep(UPDATE_CHECK_INTERVAL)
+
+
+def perform_self_update():
+    if not os.path.isdir(os.path.join(PROJECT_DIR, ".git")):
+        return False, "Self-update requires a git clone of localhost-control."
+
+    try:
+        dirty = subprocess.check_output(
+            ["git", "-C", PROJECT_DIR, "status", "--porcelain", "--untracked-files=no"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+        ).strip()
+        if dirty:
+            return False, "Local tracked files have uncommitted changes. Commit or stash them first."
+    except Exception as e:
+        return False, f"Git status check failed: {e}"
+
+    try:
+        subprocess.check_output(
+            ["git", "-C", PROJECT_DIR, "fetch", "origin", "--tags"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20,
+        )
+    except Exception as e:
+        return False, f"git fetch failed: {e}"
+
+    info = get_self_update_info()
+    if not info.get("tag"):
+        check_self_update()
+        info = get_self_update_info()
+
+    target_ref = info.get("tag") or "origin/main"
+    try:
+        subprocess.check_output(
+            ["git", "-C", PROJECT_DIR, "merge", "--ff-only", target_ref],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.CalledProcessError as e:
+        out = (e.output or "").strip()
+        return False, f"Fast-forward to {target_ref} failed: {out or e}"
+    except Exception as e:
+        return False, f"Update failed: {e}"
+
+    return True, f"Updated to {target_ref}. Restarting dashboard (other services stay running)..."
 
 # Baseline latest versions
 LATEST_VERSIONS = {
@@ -809,6 +943,7 @@ def start_service(entry):
 
     with LOCK:
         MANUALLY_STOPPED.discard(entry["id"])
+    save_state()
 
     env = os.environ.copy()
     env["PATH"] = ENV_PATH + ":" + env.get("PATH", "")
@@ -837,6 +972,7 @@ def stop_port(port: int, entry_id: str = None):
     if entry_id:
         with LOCK:
             MANUALLY_STOPPED.add(entry_id)
+        save_state()
 
     listening = get_listening_ports()
     procs = listening.get(port, [])
@@ -936,6 +1072,16 @@ def build_status_payload():
             mem_status = "warn"
 
         stack_eval = evaluate_project_stack(e, running_proc=proc)
+        updates = list(stack_eval["updates"])
+        update_needed = stack_eval["update_needed"]
+        self_update_info = get_self_update_info() if e["is_self"] else None
+        if e["is_self"] and self_update_info and self_update_info.get("update_available"):
+            updates.insert(
+                0,
+                f"localhost-control v{VERSION} → v{self_update_info['latest_version']}",
+            )
+            update_needed = True
+
         cf_hosts = cf["port_map"].get(port, [])
         services.append(
             {
@@ -945,6 +1091,7 @@ def build_status_payload():
                 "autostart": e["autostart"],
                 "mode": e["mode"],
                 "is_self": e["is_self"],
+                "self_update": self_update_info,
                 "unregistered": False,
                 "manually_stopped": e["id"] in MANUALLY_STOPPED,
                 "command": e["command"],
@@ -957,8 +1104,8 @@ def build_status_payload():
                 "proc_count": proc_count,
                 "mem_status": mem_status,
                 "stack": stack_eval["stack"],
-                "updates": stack_eval["updates"],
-                "update_needed": stack_eval["update_needed"],
+                "updates": updates,
+                "update_needed": update_needed,
                 "proc_args": proc["args"] if proc else "",
                 "conflict": (
                     {
@@ -1048,6 +1195,8 @@ def build_status_payload():
 
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "version": VERSION,
+        "self_update": get_self_update_info(),
         "conf_file": CONF_FILE,
         "mem_warn_mb": MEM_WARN_MB,
         "mem_alert_mb": MEM_ALERT_MB,
@@ -1864,7 +2013,11 @@ function render(data) {
 
     let actionBtns = '';
     if (s.is_self) {
-      actionBtns = `<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>`;
+      const su = s.self_update;
+      const updateBtn = (su && su.update_available)
+        ? `<button class="primary" title="Fast-forward to ${su.tag} and restart dashboard (other services stay running)" onclick="doSelfUpdate(this)">Update ${su.tag}</button>`
+        : '';
+      actionBtns = `${updateBtn}<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>`;
     } else if (s.running) {
       actionBtns = `<button class="warn" onclick="doAction('restart', '${s.folder}', ${s.port}, this)">Restart</button>
                     <button class="danger" onclick="doAction('stop', '${s.folder}', ${s.port}, this)">Stop</button>`;
@@ -1873,7 +2026,13 @@ function render(data) {
     }
 
     const portHref = s.port === 80 ? 'http://localhost' : `http://localhost:${s.port}`;
-    const selfTag = s.is_self ? `<span class="self-tag">Dashboard</span>` : '';
+    const selfVerTag = (s.is_self && s.self_update && s.self_update.current_version)
+      ? `<span class="self-tag">v${s.self_update.current_version}</span>`
+      : '';
+    const selfRelLink = (s.is_self && s.self_update && s.self_update.update_available && s.self_update.release_url)
+      ? `<a class="badge update-needed" style="margin-top:0;margin-left:4px" href="${s.self_update.release_url}" target="_blank" rel="noopener" onclick="event.stopPropagation()">⬆️ ${s.self_update.tag} ↗</a>`
+      : '';
+    const selfTag = s.is_self ? `<span class="self-tag">Dashboard</span>${selfVerTag}${selfRelLink}` : '';
     const editPortBtn = s.is_self
       ? ''
       : `<button class="port-edit-btn" title="Change local & Cloudflare port" onclick="startEditPort('${s.id}', '${s.folder}', ${s.port})">✎</button>`;
@@ -1937,6 +2096,24 @@ function render(data) {
         <div>${badge}</div>
       </div>`;
     }).join('');
+  }
+}
+
+async function doSelfUpdate(btn) {
+  if (btn) btn.disabled = true;
+  showToast('Updating localhost-control to latest release...');
+  try {
+    const res = await fetch('/api/self-update', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+    const out = await res.json();
+    showToast(out.message || (out.ok ? 'Updated, restarting...' : 'Update failed'));
+    if (out.ok) {
+      setTimeout(() => location.reload(), 2500);
+    } else if (btn) {
+      btn.disabled = false;
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message);
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -2224,6 +2401,13 @@ class ControlHandler(BaseHTTPRequestHandler):
                 msg_parts.append(cf_msg)
             return self._send_json({"ok": True, "message": " · ".join(msg_parts)})
 
+        if parsed.path == "/api/self-update":
+            ok, msg = perform_self_update()
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            if ok:
+                threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+            return
+
         if parsed.path == "/api/cf-port":
             hostname = (body.get("hostname") or "").strip()
             new_port = int(body.get("new_port", 0))
@@ -2240,12 +2424,15 @@ class ControlHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_state()
     t = threading.Thread(target=supervisor_loop, daemon=True)
     t.start()
+    u = threading.Thread(target=update_check_loop, daemon=True)
+    u.start()
 
     server = ThreadedHTTPServer(("", DASHBOARD_PORT), ControlHandler)
     print(
-        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Workspace Server Control listening on http://localhost (port {DASHBOARD_PORT})",
+        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Workspace Server Control v{VERSION} listening on http://localhost (port {DASHBOARD_PORT})",
         flush=True,
     )
     server.serve_forever()
