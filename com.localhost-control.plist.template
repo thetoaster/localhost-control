@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.localhost-control</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PYTHON_BIN__</string>
+		<string>__PROJECT_DIR__/server_control.py</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__PROJECT_DIR__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__HOME__/.local/bin:__HOME__/.yarn/bin</string>
+		<key>WORKSPACE_DIR</key>
+		<string>__WORKSPACE_DIR__</string>
+		<key>DASHBOARD_PORT</key>
+		<string>__DASHBOARD_PORT__</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>__PROJECT_DIR__/logs/localhost-control.log</string>
+	<key>StandardErrorPath</key>
+	<string>__PROJECT_DIR__/logs/localhost-control.log</string>
+</dict>
+</plist>

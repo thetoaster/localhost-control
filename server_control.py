@@ -13,12 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
-WORKSPACE_DIR = "/Users/roman/workspace"
-PROJECT_DIR = os.path.join(WORKSPACE_DIR, "localhost-control")
-CONF_FILE = os.path.join(PROJECT_DIR, "servers.conf")
-LOG_DIR = os.path.join(PROJECT_DIR, "logs")
-CLOUDFLARED_LOG = "/Library/Logs/com.cloudflare.cloudflared.err.log"
-CLOUDFLARED_CERT = os.path.expanduser("~/.cloudflared/cert.pem")
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _load_dotenv(path: str):
@@ -40,6 +35,14 @@ def _load_dotenv(path: str):
 
 
 _load_dotenv(os.path.join(PROJECT_DIR, ".env"))
+
+WORKSPACE_DIR = os.path.expanduser(
+    os.environ.get("WORKSPACE_DIR", os.path.dirname(PROJECT_DIR))
+)
+CONF_FILE = os.path.join(PROJECT_DIR, "servers.conf")
+LOG_DIR = os.path.join(PROJECT_DIR, "logs")
+CLOUDFLARED_LOG = "/Library/Logs/com.cloudflare.cloudflared.err.log"
+CLOUDFLARED_CERT = os.path.expanduser("~/.cloudflared/cert.pem")
 TUNNEL_ID = os.environ.get("CLOUDFLARE_TUNNEL_ID", "")
 DASHBOARD_PORT = int(os.environ.get("DASHBOARD_PORT", "80"))
 
@@ -49,7 +52,7 @@ MEM_ALERT_MB = 1536.0  # 1.5 GB (red alert)
 
 ENV_PATH = (
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/opt/node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
-    "/Users/roman/.local/bin:/Users/roman/.yarn/bin"
+    f"{os.path.expanduser('~/.local/bin')}:{os.path.expanduser('~/.yarn/bin')}"
 )
 
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -127,12 +130,8 @@ def convert_command_for_mode(folder: str, cmd: str, target_mode: str) -> str:
     if "next " in cmd:
         if target == "prod":
             # Replace `next dev (--turbopack)` with auto-build if needed + `next start`
-            if folder == "social fitness":
-                return "./node_modules/.bin/tsx src/db/seed.ts && ([ -f .next/BUILD_ID ] || ./node_modules/.bin/next build) && ./node_modules/.bin/next start -p $PORT"
             return "([ -f .next/BUILD_ID ] || ./node_modules/.bin/next build) && ./node_modules/.bin/next start -p $PORT"
         else:
-            if folder == "social fitness":
-                return "./node_modules/.bin/tsx src/db/seed.ts && ./node_modules/.bin/next dev --turbopack -p $PORT"
             return "./node_modules/.bin/next dev -p $PORT"
 
     # 2. Uvicorn projects
@@ -974,7 +973,7 @@ def build_status_payload():
             }
         )
 
-    # Auto-detect any running server inside /Users/roman/workspace/<project> not yet in servers.conf
+    # Auto-detect any running server inside WORKSPACE_DIR/<project> not yet in servers.conf
     configured_folders = {e["folder"] for e in entries}
     for port, procs in sorted(listening.items()):
         if port in claimed_ports or port == DASHBOARD_PORT or port >= 49152:
@@ -1542,7 +1541,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h1>
       <span>Workspace Server Control</span>
     </h1>
-    <div class="sub" id="confPath">/Users/roman/workspace/localhost-control/servers.conf</div>
+    <div class="sub" id="confPath">servers.conf</div>
   </div>
   <div class="top-badges">
     <label class="pill toggle" title="Toggle tech stack, startup commands, and update paths for all rows">
