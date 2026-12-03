@@ -819,14 +819,17 @@ def stop_port(port: int, entry_id: str = None):
     if not procs:
         return True, f"No process listening on port {port}"
 
+    my_pid = os.getpid()
+    my_pgid = os.getpgid(0)
     pids_to_kill = set()
     pgids_to_kill = set()
     for p in procs:
         pid = p["pid"]
         ppid = p["ppid"]
         pgid = p["pgid"]
-        pids_to_kill.add(pid)
-        if ppid > 1:
+        if pid != my_pid:
+            pids_to_kill.add(pid)
+        if ppid > 1 and ppid != my_pid:
             try:
                 p_args = subprocess.check_output(
                     ["ps", "-p", str(ppid), "-o", "args="],
@@ -837,8 +840,10 @@ def stop_port(port: int, entry_id: str = None):
                     pids_to_kill.add(ppid)
             except Exception:
                 pass
-        if pgid > 1 and pgid != os.getpgid(0):
+        if pgid > 1 and pgid != my_pgid:
             pgids_to_kill.add(pgid)
+
+    pids_to_kill.discard(my_pid)
 
     for pgid in pgids_to_kill:
         try:
@@ -859,6 +864,8 @@ def stop_port(port: int, entry_id: str = None):
 
     survivors = get_listening_ports().get(port, [])
     for p in survivors:
+        if p["pid"] == my_pid:
+            continue
         try:
             os.kill(p["pid"], signal.SIGKILL)
         except Exception:
