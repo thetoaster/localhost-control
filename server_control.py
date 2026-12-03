@@ -19,7 +19,28 @@ CONF_FILE = os.path.join(PROJECT_DIR, "servers.conf")
 LOG_DIR = os.path.join(PROJECT_DIR, "logs")
 CLOUDFLARED_LOG = "/Library/Logs/com.cloudflare.cloudflared.err.log"
 CLOUDFLARED_CERT = os.path.expanduser("~/.cloudflared/cert.pem")
-TUNNEL_ID = ""
+
+
+def _load_dotenv(path: str):
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_dotenv(os.path.join(PROJECT_DIR, ".env"))
+TUNNEL_ID = os.environ.get("CLOUDFLARE_TUNNEL_ID", "")
 DASHBOARD_PORT = int(os.environ.get("DASHBOARD_PORT", "80"))
 
 # Memory thresholds in MB
@@ -277,6 +298,8 @@ def get_cf_credentials():
 
 
 def fetch_cf_tunnel_config():
+    if not TUNNEL_ID:
+        return None
     acc_id, token = get_cf_credentials()
     if not acc_id or not token:
         return None
@@ -301,6 +324,8 @@ def fetch_cf_tunnel_config():
 def update_cf_tunnel_ports(hostnames_to_update, new_port: int):
     if not hostnames_to_update:
         return False, "No tunnel hostnames to update"
+    if not TUNNEL_ID:
+        return False, "CLOUDFLARE_TUNNEL_ID is not configured"
     acc_id, token = get_cf_credentials()
     if not acc_id or not token:
         return False, "Cloudflare credentials not found in ~/.cloudflared/cert.pem"

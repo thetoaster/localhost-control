@@ -1,0 +1,15 @@
+# ==============================================================================
+# Workspace Local Servers Configuration (Example)
+# Copy to `servers.conf` and customize for your local workspace.
+# Control UI: http://localhost
+#
+# Format:
+# Autostart | Project Folder              | Port | Reachable At                                                                 | Command
+# ==============================================================================
+
+on  | localhost-control           | 80   | http://localhost                                                             | /usr/local/bin/python3 server_control.py
+on  | running-planer              | 8765 | http://localhost:8765, https://running.example.com                           | /usr/local/bin/python3 server.py
+on  | cardclub                    | 4173 | http://localhost:4173                                                        | node --env-file=.env.local scripts/dev.mjs
+
+# --- On-demand / Deployed Online (do not auto-start locally) ---
+off | kids_budget                 | 3004 | https://budget.example.com (Cloudflare Worker), http://localhost:3004        | ./node_modules/.bin/next dev -p $PORT
