@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -13,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 GITHUB_REPO = os.environ.get("LOCALHOST_CONTROL_REPO", "thetoaster/localhost-control")
 UPDATE_CHECK_INTERVAL = 86400  # Check GitHub releases once every 24h
 STATE_FILE = "/tmp/localhost-control-state.json"
@@ -144,6 +146,10 @@ def update_check_loop():
             check_self_update()
         except Exception:
             pass
+        try:
+            check_library_updates()
+        except Exception:
+            pass
         time.sleep(UPDATE_CHECK_INTERVAL)
 
 
@@ -194,7 +200,10 @@ def perform_self_update():
 
     return True, f"Updated to {target_ref}. Restarting dashboard (other services stay running)..."
 
-# Baseline latest versions
+# Baseline latest versions (refreshed daily from npm & PyPI)
+NPM_TRACKED_PACKAGES = ("next", "react", "express", "typescript", "wrangler", "prisma", "playwright")
+PYPI_TRACKED_PACKAGES = ("fastapi", "uvicorn", "pydantic")
+
 LATEST_VERSIONS = {
     "node": "26.7.0",
     "node_lts": "22.23.2",
@@ -212,6 +221,48 @@ LATEST_VERSIONS = {
 }
 
 _STACK_CACHE = {}  # folder -> {"ts": float, "data": dict}
+
+
+def _fetch_json(url: str, timeout: int = 5):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"localhost-control/{VERSION}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _fetch_latest_pkg_version(source: str, pkg: str):
+    try:
+        if source == "npm":
+            ver = _fetch_json(f"https://registry.npmjs.org/{pkg}/latest").get("version")
+        else:
+            ver = _fetch_json(f"https://pypi.org/pypi/{pkg}/json").get("info", {}).get("version")
+        if isinstance(ver, str) and re.fullmatch(r"\d+(?:\.\d+)+", ver.strip()):
+            return pkg, ver.strip()
+        return pkg, None
+    except Exception:
+        return pkg, None
+
+
+def check_library_updates():
+    global SYS_NODE_VER, SYS_BREW_PY_VER
+    SYS_NODE_VER = get_binary_version([shutil.which("node", path=ENV_PATH) or "node", "-v"]) or SYS_NODE_VER
+    SYS_BREW_PY_VER = get_binary_version([shutil.which("python3", path=ENV_PATH) or "python3", "--version"]) or SYS_BREW_PY_VER
+
+    tasks = [("npm", p) for p in NPM_TRACKED_PACKAGES] + [("pypi", p) for p in PYPI_TRACKED_PACKAGES]
+    updated = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for pkg, ver in pool.map(lambda t: _fetch_latest_pkg_version(*t), tasks):
+            if ver:
+                updated[pkg] = ver
+
+    if updated:
+        LATEST_VERSIONS.update(updated)
+        _STACK_CACHE.clear()
 
 
 def parse_ver(v: str):
@@ -245,8 +296,8 @@ def get_binary_version(cmd_list, pattern=r"(\d+\.\d+\.\d+)"):
         return None
 
 
-SYS_NODE_VER = get_binary_version(["/usr/local/opt/node/bin/node", "-v"]) or "26.7.0"
-SYS_BREW_PY_VER = get_binary_version(["/usr/local/bin/python3", "--version"]) or "3.14.6"
+SYS_NODE_VER = get_binary_version([shutil.which("node", path=ENV_PATH) or "node", "-v"]) or "26.7.0"
+SYS_BREW_PY_VER = get_binary_version([shutil.which("python3", path=ENV_PATH) or "python3", "--version"]) or "3.14.6"
 SYS_APPLE_PY_VER = get_binary_version(["/usr/bin/python3", "--version"]) or "3.9.6"
 
 
