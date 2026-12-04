@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -10,12 +9,10 @@ import signal
 import subprocess
 import threading
 import time
-import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 GITHUB_REPO = os.environ.get("LOCALHOST_CONTROL_REPO", "thetoaster/localhost-control")
 UPDATE_CHECK_INTERVAL = 86400  # Check GitHub releases once every 24h
 STATE_FILE = "/tmp/localhost-control-state.json"
@@ -102,18 +99,33 @@ def save_state():
         pass
 
 
+def _curl_fetch(url: str, headers=None, method: str = "GET", data: bytes = None, timeout: int = 5, max_bytes: int = 0) -> str:
+    cmd = ["/usr/bin/curl", "-fsSL", "--max-time", str(timeout)]
+    if method != "GET":
+        cmd += ["-X", method]
+    for k, v in (headers or {}).items():
+        cmd += ["-H", f"{k}: {v}"]
+    if data is not None:
+        cmd += ["--data-binary", "@-"]
+    cmd.append(url)
+    out = subprocess.check_output(cmd, input=data, stderr=subprocess.DEVNULL, timeout=timeout + 2)
+    if max_bytes > 0:
+        out = out[:max_bytes]
+    return out.decode("utf-8", errors="ignore")
+
+
 def check_self_update():
     url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"localhost-control/{VERSION}",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        raw = _curl_fetch(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"localhost-control/{VERSION}",
+            },
+            timeout=5,
+        )
+        data = json.loads(raw)
         tag = (data.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV")
         release_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"
@@ -223,29 +235,31 @@ LATEST_VERSIONS = {
 _STACK_CACHE = {}  # folder -> {"ts": float, "data": dict}
 
 
-def _fetch_json(url: str, timeout: int = 5):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": f"localhost-control/{VERSION}",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
 def _fetch_latest_pkg_version(source: str, pkg: str):
     try:
         if source == "npm":
-            ver = _fetch_json(f"https://registry.npmjs.org/{pkg}/latest").get("version")
+            raw = _curl_fetch(
+                f"https://registry.npmjs.org/{pkg}/latest",
+                headers={"Accept": "application/json", "User-Agent": f"localhost-control/{VERSION}"},
+                timeout=5,
+            )
+            ver = json.loads(raw).get("version")
+            if isinstance(ver, str) and re.fullmatch(r"\d+(?:\.\d+)+", ver.strip()):
+                return ver.strip()
         else:
-            ver = _fetch_json(f"https://pypi.org/pypi/{pkg}/json").get("info", {}).get("version")
-        if isinstance(ver, str) and re.fullmatch(r"\d+(?:\.\d+)+", ver.strip()):
-            return pkg, ver.strip()
-        return pkg, None
+            xml = _curl_fetch(
+                f"https://pypi.org/rss/project/{pkg}/releases.xml",
+                headers={"Accept": "application/rss+xml, application/xml", "User-Agent": f"localhost-control/{VERSION}"},
+                timeout=5,
+                max_bytes=8192,
+            )
+            for ver in re.findall(r"<item>\s*<title>([^<]+)</title>", xml):
+                v = ver.strip()
+                if re.fullmatch(r"\d+(?:\.\d+)+", v):
+                    return v
+        return None
     except Exception:
-        return pkg, None
+        return None
 
 
 def check_library_updates():
@@ -253,10 +267,10 @@ def check_library_updates():
     SYS_NODE_VER = get_binary_version([shutil.which("node", path=ENV_PATH) or "node", "-v"]) or SYS_NODE_VER
     SYS_BREW_PY_VER = get_binary_version([shutil.which("python3", path=ENV_PATH) or "python3", "--version"]) or SYS_BREW_PY_VER
 
-    tasks = [("npm", p) for p in NPM_TRACKED_PACKAGES] + [("pypi", p) for p in PYPI_TRACKED_PACKAGES]
     updated = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for pkg, ver in pool.map(lambda t: _fetch_latest_pkg_version(*t), tasks):
+    for source, pkgs in (("npm", NPM_TRACKED_PACKAGES), ("pypi", PYPI_TRACKED_PACKAGES)):
+        for pkg in pkgs:
+            ver = _fetch_latest_pkg_version(source, pkg)
             if ver:
                 updated[pkg] = ver
 
@@ -488,18 +502,18 @@ def fetch_cf_tunnel_config():
     if not acc_id or not token:
         return None
     url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/cfd_tunnel/{TUNNEL_ID}/configurations"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            resp = json.loads(r.read().decode("utf-8"))
-            if resp.get("success"):
-                return resp.get("result")
+        raw = _curl_fetch(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            timeout=5,
+        )
+        resp = json.loads(raw)
+        if resp.get("success"):
+            return resp.get("result")
     except Exception:
         pass
     return None
@@ -538,21 +552,21 @@ def update_cf_tunnel_ports(hostnames_to_update, new_port: int):
 
     url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/cfd_tunnel/{TUNNEL_ID}/configurations"
     payload = json.dumps({"config": cfg}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        method="PUT",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=6) as r:
-            resp = json.loads(r.read().decode("utf-8"))
-            if resp.get("success"):
-                ver = resp.get("result", {}).get("version", "?")
-                return True, f"Cloudflare Tunnel updated ({', '.join(updated_hosts)} → :{new_port}, v{ver})"
+        raw = _curl_fetch(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="PUT",
+            data=payload,
+            timeout=6,
+        )
+        resp = json.loads(raw)
+        if resp.get("success"):
+            ver = resp.get("result", {}).get("version", "?")
+            return True, f"Cloudflare Tunnel updated ({', '.join(updated_hosts)} → :{new_port}, v{ver})"
     except Exception as e:
         return False, f"Cloudflare API error: {e}"
     return False, "Cloudflare API update failed"
@@ -2229,12 +2243,13 @@ setInterval(fetchStatus, 5000);
 """
 
 
-class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
+class ReusableHTTPServer(HTTPServer):
     allow_reuse_address = True
-    daemon_threads = True
+    request_queue_size = 16
 
 
 class ControlHandler(BaseHTTPRequestHandler):
+    timeout = 5
     def log_message(self, format, *args):
         pass
 
@@ -2481,7 +2496,7 @@ def main():
     u = threading.Thread(target=update_check_loop, daemon=True)
     u.start()
 
-    server = ThreadedHTTPServer(("", DASHBOARD_PORT), ControlHandler)
+    server = ReusableHTTPServer(("", DASHBOARD_PORT), ControlHandler)
     print(
         f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Workspace Server Control v{VERSION} listening on http://localhost (port {DASHBOARD_PORT})",
         flush=True,
