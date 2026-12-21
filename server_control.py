@@ -69,6 +69,7 @@ _SELF_UPDATE = {
     "tag": None,
     "release_url": None,
     "update_available": False,
+    "urgent": False,
     "checked_at": 0.0,
 }
 
@@ -130,6 +131,11 @@ def check_self_update():
         latest_ver = tag.lstrip("vV")
         release_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"
         available = bool(latest_ver and ver_lt(VERSION, latest_ver))
+        release_text = f"{data.get('name') or ''}\n{data.get('body') or ''}"
+        urgent = bool(
+            available
+            and re.search(r"\b(security|cve-\d{4}-\d+|urgent|critical)\b", release_text, re.I)
+        )
         with LOCK:
             _SELF_UPDATE.update(
                 {
@@ -138,6 +144,7 @@ def check_self_update():
                     "tag": tag or None,
                     "release_url": release_url,
                     "update_available": available,
+                    "urgent": urgent,
                     "checked_at": time.time(),
                 }
             )
@@ -160,6 +167,10 @@ def update_check_loop():
             pass
         try:
             check_library_updates()
+        except Exception:
+            pass
+        try:
+            check_security_advisories()
         except Exception:
             pass
         time.sleep(UPDATE_CHECK_INTERVAL)
@@ -232,7 +243,128 @@ LATEST_VERSIONS = {
     "pydantic": "2.14.3",
 }
 
+PYTHON_MIN_SUPPORTED = "3.11.0"
+
 _STACK_CACHE = {}  # folder -> {"ts": float, "data": dict}
+_VULN_CACHE = {}  # (ecosystem, pkg, version) -> list[str]
+_VULN_PENDING = set()
+_VULN_CHECK_ACTIVE = False
+_VULN_NEXT_RETRY = 0.0
+
+
+def _is_exact_ver(v: str) -> bool:
+    return bool(v and re.fullmatch(r"\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?", v.strip()))
+
+
+def _format_security_note(vulns) -> str:
+    if not vulns:
+        return ""
+    if len(vulns) == 1:
+        return f"security: {vulns[0]}"
+    return f"security: {vulns[0]} +{len(vulns) - 1}"
+
+
+def _query_osv_batch(keys):
+    if not keys:
+        return {}
+    payload = json.dumps(
+        {
+            "queries": [
+                {"package": {"name": pkg, "ecosystem": eco}, "version": ver}
+                for eco, pkg, ver in keys
+            ]
+        }
+    ).encode("utf-8")
+    raw = _curl_fetch(
+        "https://api.osv.dev/v1/querybatch",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": f"localhost-control/{VERSION}",
+        },
+        method="POST",
+        data=payload,
+        timeout=8,
+    )
+    results = json.loads(raw).get("results", [])
+    out = {}
+    for key, item in zip(keys, results):
+        vulns = []
+        for v in (item.get("vulns") or []):
+            vid = v.get("id") if isinstance(v, dict) else None
+            if isinstance(vid, str) and re.fullmatch(r"[A-Za-z0-9._-]+", vid):
+                vulns.append(vid)
+        out[key] = vulns
+    return out
+
+
+def _run_pending_vuln_checks():
+    global _VULN_CHECK_ACTIVE, _VULN_NEXT_RETRY
+    try:
+        time.sleep(0.2)
+        while True:
+            with LOCK:
+                batch = sorted(_VULN_PENDING)
+                _VULN_PENDING.clear()
+            if not batch:
+                return
+            try:
+                res = _query_osv_batch(batch)
+            except Exception:
+                with LOCK:
+                    _VULN_PENDING.update(batch)
+                    _VULN_NEXT_RETRY = time.time() + 300
+                return
+            with LOCK:
+                _VULN_CACHE.update(res)
+                _STACK_CACHE.clear()
+    finally:
+        with LOCK:
+            _VULN_CHECK_ACTIVE = False
+
+
+def _queue_vuln_check(ecosystem: str, pkg: str, version: str):
+    global _VULN_CHECK_ACTIVE
+    ver = (version or "").strip()
+    if not _is_exact_ver(ver):
+        return []
+    key = (ecosystem, pkg, ver)
+    start_worker = False
+    with LOCK:
+        if key in _VULN_CACHE:
+            return list(_VULN_CACHE[key])
+        _VULN_PENDING.add(key)
+        if not _VULN_CHECK_ACTIVE and time.time() >= _VULN_NEXT_RETRY:
+            _VULN_CHECK_ACTIVE = True
+            start_worker = True
+    if start_worker:
+        threading.Thread(target=_run_pending_vuln_checks, daemon=True).start()
+    return []
+
+
+def check_security_advisories():
+    global _VULN_CHECK_ACTIVE
+    with LOCK:
+        _VULN_CHECK_ACTIVE = True
+    try:
+        for e in parse_conf():
+            try:
+                evaluate_project_stack(e)
+            except Exception:
+                pass
+        with LOCK:
+            keys = sorted(set(_VULN_CACHE.keys()) | _VULN_PENDING)
+            _VULN_PENDING.clear()
+        if not keys:
+            return
+        res = _query_osv_batch(keys)
+        with LOCK:
+            _VULN_CACHE.update(res)
+            _STACK_CACHE.clear()
+    except Exception:
+        pass
+    finally:
+        with LOCK:
+            _VULN_CHECK_ACTIVE = False
 
 
 def _fetch_latest_pkg_version(source: str, pkg: str):
@@ -352,7 +484,7 @@ def convert_command_for_mode(folder: str, cmd: str, target_mode: str) -> str:
 
 
 def evaluate_project_stack(entry, running_proc=None):
-    """Evaluates the tech stack of a workspace project and returns stack items & needed updates."""
+    """Evaluates the tech stack of a workspace project and separates urgent (security) vs optional updates."""
     folder = entry["folder"]
     abs_path = entry["abs_path"]
     cmd = entry["command"]
@@ -363,7 +495,8 @@ def evaluate_project_stack(entry, running_proc=None):
         base = cached["data"]
     else:
         stack_items = []
-        updates = []
+        urgent_updates = []
+        optional_updates = []
 
         pkg_json_path = os.path.join(abs_path, "package.json")
         venv_dir = os.path.join(abs_path, ".venv")
@@ -410,18 +543,27 @@ def evaluate_project_stack(entry, running_proc=None):
 
                 stack_items.append(f"{label} {inst_ver}")
                 latest = LATEST_VERSIONS.get(pkg_key)
-                if latest and ver_lt(inst_ver, latest):
-                    updates.append(f"{label} {inst_ver} → {latest}")
+                vulns = _queue_vuln_check("npm", pkg_key, inst_ver)
+                if vulns:
+                    note = _format_security_note(vulns)
+                    if latest and ver_lt(inst_ver, latest):
+                        urgent_updates.append(f"{label} {inst_ver} → {latest} ({note})")
+                    else:
+                        urgent_updates.append(f"{label} {inst_ver} ({note})")
+                elif latest and ver_lt(inst_ver, latest):
+                    optional_updates.append(f"{label} {inst_ver} → {latest}")
 
             if "--openssl-legacy-provider" in cmd:
-                updates.append("Legacy flag --openssl-legacy-provider")
+                urgent_updates.append("Legacy flag --openssl-legacy-provider (security)")
 
         if os.path.isdir(venv_dir):
             venv_py = os.path.join(venv_dir, "bin", "python")
             py_ver = get_binary_version([venv_py, "--version"]) or "3.x"
             stack_items.append(f"Python {py_ver}")
-            if ver_lt(py_ver, "3.14.0"):
-                updates.append(f"Python {py_ver} → {SYS_BREW_PY_VER}")
+            if ver_lt(py_ver, PYTHON_MIN_SUPPORTED):
+                urgent_updates.append(f"Python {py_ver} (EOL) → {SYS_BREW_PY_VER}")
+            elif ver_lt(py_ver, "3.14.0"):
+                optional_updates.append(f"Python {py_ver} → {SYS_BREW_PY_VER}")
 
             dist_infos = glob.glob(
                 os.path.join(venv_dir, "lib", "python*", "site-packages", "*.dist-info")
@@ -444,20 +586,32 @@ def evaluate_project_stack(entry, running_proc=None):
                     iver = py_pkgs[py_key]
                     stack_items.append(f"{label} {iver}")
                     latest = LATEST_VERSIONS.get(py_key)
-                    if latest and ver_lt(iver, latest):
-                        updates.append(f"{label} {iver} → {latest}")
+                    vulns = _queue_vuln_check("PyPI", py_key, iver)
+                    if vulns:
+                        note = _format_security_note(vulns)
+                        if latest and ver_lt(iver, latest):
+                            urgent_updates.append(f"{label} {iver} → {latest} ({note})")
+                        else:
+                            urgent_updates.append(f"{label} {iver} ({note})")
+                    elif latest and ver_lt(iver, latest):
+                        optional_updates.append(f"{label} {iver} → {latest}")
 
         elif "python" in cmd:
             if "/usr/bin/python3" in cmd:
                 stack_items.insert(0, f"Python {SYS_APPLE_PY_VER} (Xcode)")
-                updates.append(f"Python {SYS_APPLE_PY_VER} (EOL) → {SYS_BREW_PY_VER}")
+                urgent_updates.append(f"Python {SYS_APPLE_PY_VER} (EOL) → {SYS_BREW_PY_VER}")
             else:
                 stack_items.insert(0, f"Python {SYS_BREW_PY_VER}")
 
-        base = {"stack": stack_items, "updates": updates}
+        base = {
+            "stack": stack_items,
+            "urgent_updates": urgent_updates,
+            "optional_updates": optional_updates,
+        }
         _STACK_CACHE[folder] = {"ts": now, "data": base}
 
-    updates_out = list(base["updates"])
+    urgent_out = list(base["urgent_updates"])
+    optional_out = list(base["optional_updates"])
     if running_proc:
         p_args = running_proc.get("args", "")
         m = re.search(r"next-server\s+\(v([0-9.]+)\)", p_args)
@@ -467,14 +621,25 @@ def evaluate_project_stack(entry, running_proc=None):
                 if s.startswith("Next "):
                     disk_next = s.split(" ", 1)[1]
                     if ver_lt(running_next, disk_next):
-                        updates_out.insert(
-                            0, f"Running v{running_next} in RAM (Restart for v{disk_next})"
-                        )
+                        vulns = _queue_vuln_check("npm", "next", running_next)
+                        if vulns:
+                            urgent_out.insert(
+                                0,
+                                f"Running v{running_next} in RAM ({_format_security_note(vulns)}; restart for v{disk_next})",
+                            )
+                        else:
+                            optional_out.insert(
+                                0,
+                                f"Running v{running_next} in RAM (Restart for v{disk_next})",
+                            )
 
     return {
         "stack": base["stack"],
-        "updates": updates_out,
-        "update_needed": len(updates_out) > 0,
+        "urgent_updates": urgent_out,
+        "optional_updates": optional_out,
+        "updates": urgent_out + optional_out,
+        "update_needed": len(urgent_out) > 0,
+        "update_available": len(optional_out) > 0,
     }
 
 
@@ -1137,15 +1302,23 @@ def build_status_payload():
             mem_status = "warn"
 
         stack_eval = evaluate_project_stack(e, running_proc=proc)
-        updates = list(stack_eval["updates"])
-        update_needed = stack_eval["update_needed"]
+        urgent_updates = list(stack_eval["urgent_updates"])
+        optional_updates = list(stack_eval["optional_updates"])
         self_update_info = get_self_update_info() if e["is_self"] else None
         if e["is_self"] and self_update_info and self_update_info.get("update_available"):
-            updates.insert(
-                0,
-                f"localhost-control v{VERSION} → v{self_update_info['latest_version']}",
-            )
-            update_needed = True
+            if self_update_info.get("urgent"):
+                urgent_updates.insert(
+                    0,
+                    f"localhost-control v{VERSION} → v{self_update_info['latest_version']} (security release)",
+                )
+            else:
+                optional_updates.insert(
+                    0,
+                    f"localhost-control v{VERSION} → v{self_update_info['latest_version']}",
+                )
+        updates = urgent_updates + optional_updates
+        update_needed = len(urgent_updates) > 0
+        update_available = len(optional_updates) > 0
 
         cf_hosts = cf["port_map"].get(port, [])
         services.append(
@@ -1169,8 +1342,11 @@ def build_status_payload():
                 "proc_count": proc_count,
                 "mem_status": mem_status,
                 "stack": stack_eval["stack"],
+                "urgent_updates": urgent_updates,
+                "optional_updates": optional_updates,
                 "updates": updates,
                 "update_needed": update_needed,
+                "update_available": update_available,
                 "proc_args": proc["args"] if proc else "",
                 "conflict": (
                     {
@@ -1234,8 +1410,11 @@ def build_status_payload():
                     "proc_count": p.get("proc_count", 1),
                     "mem_status": mem_status,
                     "stack": stack_eval["stack"],
+                    "urgent_updates": stack_eval["urgent_updates"],
+                    "optional_updates": stack_eval["optional_updates"],
                     "updates": stack_eval["updates"],
                     "update_needed": stack_eval["update_needed"],
+                    "update_available": stack_eval["update_available"],
                     "proc_args": args,
                     "conflict": None,
                     "cloudflare_tunnel_hosts": cf["port_map"].get(port, []),
@@ -1507,24 +1686,53 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge.up { background: var(--green-bg); color: #56d364; border: 1px solid rgba(46,160,67,0.35); }
   .badge.down { background: rgba(139,148,158,0.12); color: var(--muted); border: 1px solid rgba(139,148,158,0.2); }
   .badge.conflict { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.35); }
+  .update-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+  }
   .badge.update-needed {
-    background: var(--amber-bg);
-    color: #f0b72f;
-    border: 1px solid rgba(210, 153, 34, 0.45);
+    background: var(--red-bg);
+    color: #ff7b72;
+    border: 1px solid rgba(248, 81, 73, 0.55);
     font-size: 10.5px;
     padding: 2px 7px;
-    margin-top: 5px;
     cursor: pointer;
   }
   .badge.update-needed:hover {
-    background: rgba(210, 153, 34, 0.28);
+    background: rgba(248, 81, 73, 0.28);
+  }
+  .badge.update-available {
+    background: var(--blue-bg);
+    color: #79c0ff;
+    border: 1px solid rgba(88, 166, 255, 0.4);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    cursor: pointer;
+  }
+  .badge.update-available:hover {
+    background: rgba(88, 166, 255, 0.25);
   }
   .update-details {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10.5px;
-    color: #e3b341;
-    margin-top: 4px;
+    margin-top: 5px;
     line-height: 1.35;
+  }
+  .update-details.urgent {
+    color: #ff7b72;
+  }
+  .update-details.optional {
+    color: #79c0ff;
+  }
+  .update-group-label {
+    font-size: 9.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.85;
+    margin-bottom: 1px;
   }
   .badge.mem-ok { background: rgba(255,255,255,0.04); color: #c9d1d9; border: 1px solid var(--border); }
   .badge.mem-warn { background: var(--amber-bg); color: #e3b341; border: 1px solid rgba(210,153,34,0.45); }
@@ -2015,8 +2223,13 @@ function render(data) {
   document.getElementById('cfVersion').textContent = cf.version ? `Tunnel Config v${cf.version}` : '';
 
   const runningCount = data.services.filter(s => s.running).length;
-  const updateCount = data.services.filter(s => s.update_needed).length;
-  document.getElementById('runningSummary').textContent = `${runningCount} of ${data.services.length} running · ${updateCount} with updates available`;
+  const urgentCount = data.services.filter(s => s.update_needed).length;
+  const optionalCount = data.services.filter(s => s.update_available).length;
+  const summaryParts = [`${runningCount} of ${data.services.length} running`];
+  if (urgentCount > 0) summaryParts.push(`${urgentCount} update${urgentCount === 1 ? '' : 's'} needed (security)`);
+  if (optionalCount > 0) summaryParts.push(`${optionalCount} update${optionalCount === 1 ? '' : 's'} available`);
+  if (urgentCount === 0 && optionalCount === 0) summaryParts.push('all up to date');
+  document.getElementById('runningSummary').textContent = summaryParts.join(' · ');
 
   const tbody = document.getElementById('servicesBody');
   tbody.innerHTML = data.services.map(s => {
@@ -2033,10 +2246,26 @@ function render(data) {
       statusHtml = `<div><span class="badge down">STOPPED</span></div>`;
     }
 
-    if (s.update_needed && s.updates && s.updates.length) {
-      statusHtml += `<div><span class="badge update-needed" title="Click to toggle update path details" onclick="toggleRowExpand('${s.id}')">⬆️ UPDATE NEEDED</span></div>`;
+    const urgentUpdates = s.urgent_updates || [];
+    const optionalUpdates = s.optional_updates || [];
+    if (urgentUpdates.length || optionalUpdates.length) {
+      let badges = '';
+      if (urgentUpdates.length) {
+        const label = urgentUpdates.length > 1 ? `🛡️ UPDATE NEEDED (${urgentUpdates.length})` : '🛡️ UPDATE NEEDED';
+        badges += `<span class="badge update-needed" title="Urgent security update needed - click to toggle details" onclick="toggleRowExpand('${s.id}')">${label}</span>`;
+      }
+      if (optionalUpdates.length) {
+        const label = optionalUpdates.length > 1 ? `⬆️ UPDATE AVAILABLE (${optionalUpdates.length})` : '⬆️ UPDATE AVAILABLE';
+        badges += `<span class="badge update-available" title="Optional update available - click to toggle details" onclick="toggleRowExpand('${s.id}')">${label}</span>`;
+      }
+      statusHtml += `<div class="update-badges">${badges}</div>`;
       if (isExpanded) {
-        statusHtml += `<div class="update-details">${s.updates.join('<br>')}</div>`;
+        if (urgentUpdates.length) {
+          statusHtml += `<div class="update-details urgent"><div class="update-group-label">Urgent (security)</div>${urgentUpdates.join('<br>')}</div>`;
+        }
+        if (optionalUpdates.length) {
+          statusHtml += `<div class="update-details optional"><div class="update-group-label">Optional</div>${optionalUpdates.join('<br>')}</div>`;
+        }
       }
     }
 
@@ -2094,8 +2323,10 @@ function render(data) {
     const selfVerTag = (s.is_self && s.self_update && s.self_update.current_version)
       ? `<span class="self-tag">v${s.self_update.current_version}</span>`
       : '';
+    const selfRelCls = (s.self_update && s.self_update.urgent) ? 'update-needed' : 'update-available';
+    const selfRelIcon = (s.self_update && s.self_update.urgent) ? '🛡️' : '⬆️';
     const selfRelLink = (s.is_self && s.self_update && s.self_update.update_available && s.self_update.release_url)
-      ? `<a class="badge update-needed" style="margin-top:0;margin-left:4px" href="${s.self_update.release_url}" target="_blank" rel="noopener" onclick="event.stopPropagation()">⬆️ ${s.self_update.tag} ↗</a>`
+      ? `<a class="badge ${selfRelCls}" style="margin-left:4px;text-decoration:none" href="${s.self_update.release_url}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${selfRelIcon} ${s.self_update.tag} ↗</a>`
       : '';
     const selfTag = s.is_self ? `<span class="self-tag">Dashboard</span>${selfVerTag}${selfRelLink}` : '';
     const editPortBtn = s.is_self
