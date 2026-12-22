@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 GITHUB_REPO = os.environ.get("LOCALHOST_CONTROL_REPO", "thetoaster/localhost-control")
 UPDATE_CHECK_INTERVAL = 86400  # Check GitHub releases once every 24h
 STATE_FILE = "/tmp/localhost-control-state.json"
